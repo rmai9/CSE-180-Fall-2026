@@ -9,14 +9,19 @@
 
   <buildtool_depend>ament_cmake</buildtool_depend>
 
-  <!-- Only what the code uses so far: rclcpp, the course navigation package,
-       geometry_msgs (map-frame poses) and tf2/tf2_ros (map <- base_link).
-       sensor_msgs, vision_msgs and nav_msgs are added in the stage that uses
-       them. -->
+  <!-- Only what the code uses: rclcpp, the course navigation package,
+       geometry_msgs (map-frame poses and the back-projected point), tf2/tf2_ros
+       (map <- base_link, and map <- camera at the image stamp),
+       tf2_geometry_msgs (transforming that point), sensor_msgs (depth image and
+       CameraInfo) and vision_msgs (the detector's Detection2DArray). nav_msgs is
+       still unused. -->
   <depend>rclcpp</depend>
   <depend>geometry_msgs</depend>
+  <depend>sensor_msgs</depend>
+  <depend>vision_msgs</depend>
   <depend>tf2</depend>
   <depend>tf2_ros</depend>
+  <depend>tf2_geometry_msgs</depend>
   <depend>navigation</depend>
 
   <test_depend>ament_lint_auto</test_depend>

@@ -1,10 +1,11 @@
 // search -- final project: find the people in the warehouse map and report them.
 //
-// Stage 3 (this file): navigation-only search state machine. The robot drives a
-// short list of map-frame viewpoints, turns once at each of them, and drives back
-// to the pose it saved at startup. There is no perception yet: RGB/depth
-// processing, person merging and markers arrive in the later stages (README.md,
-// section G).
+// Stage 3 built the navigation-only search state machine: the robot drives a short
+// list of map-frame viewpoints, turns once at each of them, and drives back to the
+// pose it saved at startup. Stage 5 (this file plus perception.cpp) adds the first
+// perception: at each viewpoint, before and after the turn, the detector's boxes
+// are localised in the map frame and printed against the known person positions.
+// Merging repeated sightings and markers arrive in stage 6 (README.md, section G).
 //
 // Shape: one node named "search" created in main(), plus the course Navigator
 // created in main() and handed by reference to the free functions below. That is
@@ -31,6 +32,8 @@
 #include <tf2_ros/transform_listener.h>
 
 #include <navigation/navigation.hpp>
+
+#include "perception.hpp"
 
 // ---------------------------------------------------------------------------
 // Search plan, in the map frame.
@@ -392,6 +395,13 @@ void run_search(
             "Waypoint %zu/%zu reached; robot is %.2f m from the requested pose.",
             waypoint_index + 1, WAYPOINT_COUNT,
             planar_distance(robot_pose, waypoint.x, waypoint.y));
+
+          // Stationary, still facing the person this viewpoint was chosen for.
+          perception::report(
+            node, tf_buffer,
+            "arrival at waypoint " + std::to_string(waypoint_index + 1) + "/" +
+            std::to_string(WAYPOINT_COUNT));
+
           state = SEND_SPIN;
           break;
         }
@@ -441,6 +451,14 @@ void run_search(
             node->get_logger(),
             "Spin finished at waypoint %zu/%zu; robot yaw is now %.2f rad.",
             waypoint_index + 1, WAYPOINT_COUNT, yaw_of(robot_pose.orientation));
+
+          // Same check after the quarter turn: with these viewpoints a person 3.5-4 m
+          // ahead ends up 90 deg off the camera axis, i.e. outside the 71.6 deg field
+          // of view, so an empty array here is geometry, not a failure.
+          perception::report(
+            node, tf_buffer,
+            "after the spin at waypoint " + std::to_string(waypoint_index + 1) + "/" +
+            std::to_string(WAYPOINT_COUNT));
         } else {
           RCLCPP_WARN(
             node->get_logger(),
@@ -536,6 +554,10 @@ int main(int argc, char ** argv)
   tf_buffer = std::make_shared<tf2_ros::Buffer>(node->get_clock());
   tf2_ros::TransformListener tf_listener(*tf_buffer, node, false);
 
+  // Detection, depth and CameraInfo subscriptions on this node. They just store
+  // the newest messages; the localisation happens at the viewpoints below.
+  perception::attach(node);
+
   int exit_code = 0;
 
   {
@@ -582,6 +604,11 @@ int main(int argc, char ** argv)
   // Navigator is destroyed here, before rclcpp::shutdown(), so its destructor's
   // CancelTask() runs while the context is still valid. The state machine has
   // already cancelled an interrupted goal itself; this is the backstop.
+
+  // Release the perception subscriptions while the context is still alive; as
+  // file-scope handles they would otherwise be finalised after rclcpp::shutdown()
+  // and abort the process, turning a deliberate exit code into 250.
+  perception::detach();
 
   if (exit_code == 0 && interrupt_signal != 0) {
     // 128 + the signal number, the shell convention: 130 for SIGINT, 143 for

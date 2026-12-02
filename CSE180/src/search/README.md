@@ -16,7 +16,8 @@ stages do not have to rediscover them.
 
 ### What the package does now
 
-`src/search.cpp`:
+`src/search.cpp` drives the search; `src/perception.cpp` turns the detector's boxes into
+map-frame positions. Together:
 
 1. creates the node `search`, a TF buffer/listener for `map ← base_link` and the course
    `Navigator`, linked through the exported `navigation::navigator` target;
@@ -31,7 +32,15 @@ stages do not have to rediscover them.
    `aborted by Nav2`, `canceled` and an unknown result code;
 7. cancels a goal that is still running if the process is interrupted, then logs a summary line
    and exits with 0 (search completed), 128 + the signal number (130 for Ctrl+C, 143 for
-   SIGTERM) or 1 (startup failure).
+   SIGTERM) or 1 (startup failure);
+8. subscribes to `/detector/detections`, `/rgbd_camera/depth_image` and
+   `/rgbd_camera/camera_info`, keeping the newest messages and a 2 s depth ring buffer keyed by
+   stamp — the callbacks only store, nothing is computed in them;
+9. at each viewpoint, once on arrival and once after the turn, localises every person in the
+   newest detection array: median depth over a 16 × 8 px patch at the box centre,
+   back-projection with `K`, transform into `map` at the image stamp, and one log line per
+   detection plus the distance from the strongest one to the nearest known person position,
+   marked `within`/`OUTSIDE` the 0.5 m target.
 
 The waypoints are a two-entry table in the map frame (`WAYPOINTS` in `search.cpp`); the home
 pose is wherever the robot was when the node started. A failed waypoint is counted and the
@@ -39,12 +48,14 @@ search continues with the next one; a failed return home is reported as such.
 
 ### What has been tested (simulation running)
 
-Nine runs. Eight ran in the `tb4_warehouse` simulation, each starting with the robot teleported
-to the launch pose (2.12, −21.30, yaw 1.57) and AMCL re-seeded, checked against Gazebo and TF
-before the node started; run 8 deliberately ran with no simulation at all. Runs 1–3 validated
-the search itself, runs 4–7 closed the Ctrl+C and exit-code gaps, run 8 exercises the
-readiness gate's failure branch, and run 9 repeats the cycle with instrumentation to explain
-run 6's 0.83 m residual. All durations are wall-clock times taken from the run's log.
+Twelve runs. Eleven ran in the `tb4_warehouse` simulation, each starting with the robot
+teleported to the launch pose (2.12, −21.30, yaw 1.57) and AMCL re-seeded, checked against
+Gazebo and TF before the node started; run 8 deliberately ran with no simulation at all.
+Runs 1–3 validated the search itself, runs 4–7 closed the Ctrl+C and exit-code gaps, run 8
+exercises the readiness gate's failure branch, and run 9 repeats the cycle with instrumentation
+to explain run 6's 0.83 m residual. Runs 10–12 are stage 5: the same search with the detector
+running, checking depth localisation at both viewpoints. All durations are wall-clock times
+taken from the run's log.
 
 | Run | What it tested | Result |
 |---|---|---|
@@ -56,6 +67,9 @@ run 6's 0.83 m residual. All durations are wall-clock times taken from the run's
 | 6 — full cycle, exit code captured | the pass path and its exit status | **pass**: waypoint 1 in 56.2 s (0.83 m from the requested pose — the largest residual recorded and above the 0.25 m `xy_goal_tolerance` the goal checker uses; explained in section E), spin 1.8 s, waypoint 2 in 145.6 s (0.05 m), spin 1.7 s, home in 188.0 s (0.11 m), 393 s from the first goal to exit; summary `2/2 waypoints reached, 0 failed, 2 spin(s) done, home reached`, then `search finished, exiting with code 0`, and `echo $?` recorded 0. |
 | 8 — readiness gate timeout | the gate's failure branch and its exit status | **pass**: with no simulation running, so neither lifecycle service exists, the node logged `Nav2 did not appear within 60 s (/amcl/get_state missing, /bt_navigator/get_state missing). Is the simulation with Nav2 running?`, then `Nav2 is not usable; exiting.` and `search finished, exiting with code 1`; `$?` was 1 and the process took 61 s from start to exit. |
 | 9 — instrumented repeat | run 6's 0.83 m residual, plus a second full cycle | **pass**: waypoint 1 in 63.1 s (0.05 m; an independent TF listener read 0.063 m at that instant), spin 1.8 s, waypoint 2 in 159.0 s (0.05 m; listener 0.010 m), spin 2.4 s, home in 211.1 s (0.11 m), 438 s from the first goal to exit, `exiting with code 0`, `$?` = 0. The legs are slower than run 6's because a 20 Hz TF probe and a Gazebo query loop were running alongside. The 0.83 m did not reproduce; section E has the measurements. |
+| 10 — stage 5, first attempt | the perception wiring | **fails as a validation, two bugs found**: all three subscriptions were created and immediately destroyed — `create_subscription()`'s return value was dropped, and the node keeps only a weak reference — so `ros2 node info /search` listed no camera or detection subscriber and every viewpoint logged `no /detector/detections message received` while the detector was publishing at 1.7 Hz; and on Ctrl+C the process printed `exiting with code 130` and then aborted with `std::system_error: Invalid argument` (status 250), because the subscription handles were file-scope objects finalised during static destruction, after `rclcpp::shutdown()`. Fixed by owning the handles and releasing them in `perception::detach()` before shutdown. |
+| 11 — stage 5, full run with the detector live | depth localisation at both viewpoints | **pass on the estimate, one artefact**: waypoint 1 — 1 person, score 0.821, depth 3.38 m → map (1.23, −0.91), **0.24 m** from person 1; waypoint 2 — score 0.826, depth 4.02 m → map (−12.31, 15.20), **0.37 m** from person 2; both `within the 0.5 m target`. Both post-spin arrays held 0 detections (geometry, section E). `tf2_ros` logged `Do not call … lookupTransform with a timeout unless …` as an ERROR on every lookup, because the buffer is filled by the same thread that asks; the lookup now has no timeout. The home leg was `aborted by Nav2` in this run; exit 0. |
+| 12 — stage 5, final code | the same full run after the lookup change | **pass**: waypoint 1 — score 0.787, depth 3.43 m → map (1.21, −0.95), **0.21 m** from person 1; waypoint 2 — score 0.806, depth 3.88 m → map (−12.13, 15.13), **0.19 m** from person 2; 0 detections in both post-spin arrays; no tf2 error lines; `2/2 waypoints reached, 0 failed, 2 spin(s) done, home reached` (0.72 m off the saved pose) and `exiting with code 0`, `$?` = 0. |
 
 | Check | Command | Result |
 |---|---|---|
@@ -74,11 +88,11 @@ the interrupt was tested once, at one point of one leg.
 
 ### What remains unimplemented
 
-RGB/depth subscriptions and depth buffering; back-projection and TF localisation of a
-detection; association and merging of the detector's boxes; `MarkerArray` output; map-derived
-viewpoints (reachability, 71.6° field of view, overlapping views); a parameter- or file-driven
-waypoint list; observing while the robot is moving. The detector itself is now the separate
-`detector` package (`CSE180/src/detector/README.md`); this node does not subscribe to it yet.
+Association and merging of the detector's boxes (0.6 m association, running average, distinct
+observation counting); `MarkerArray` output; map-derived viewpoints (reachability, 71.6° field
+of view, overlapping views); a parameter- or file-driven waypoint list; observing while the
+robot is moving and while it is turning — the current snapshot looks only at the newest array,
+so the quarter turn itself observes nothing.
 
 ---
 
@@ -584,6 +598,37 @@ draining the queue was not isolated. A fix is deliberately not in this stage; th
 are a dedicated TF thread (what the lab programs do), spinning the node for a bounded interval
 before reading, or reading at the task's end stamp with a tolerance.
 
+### Stage-5 limitations and corrections
+
+* **The post-spin observation is empty by geometry, not by failure.** At both viewpoints the
+  person is dead ahead and 3.5–4.0 m away; a 1.57 rad turn puts it at 90° from the camera axis,
+  outside the 71.6° horizontal field of view, so the array published after the turn has no
+  detections. Both stage-5 runs measured exactly that, twice. A post-turn estimate needs a
+  smaller turn or overlapping viewpoints — stage 8's subject.
+* **The accuracy claim is two runs, two viewpoints, one person each.** 0.24 m and 0.37 m
+  (run 11), 0.21 m and 0.19 m (run 12), at 3.4–4.0 m, standing still, at 0.79–0.83 confidence.
+  Nothing here tests a distant, oblique, occluded or moving person, two people in one frame, or
+  several viewpoints of the same person.
+* **The depth is a surface distance at the box centre**, which sits on the torso, so the
+  estimate is the front of the person — systematically ~0.2 m nearer than the body centre. That
+  bias is inside the 0.5 m target, but it is bias, not noise.
+* **`map` comes from TF, so the estimate inherits AMCL's map-frame error** (0.71 m measured at
+  the end of run 9). The numbers above are compared with the world positions from the map file
+  and therefore include that error; they do not measure the camera pipeline alone.
+* **The robot-pose staleness described above still reaches the log.** Run 11 printed
+  `Waypoint 2/2 reached; robot is 16.27 m from the requested pose` because the TF read at that
+  moment failed (extrapolation into the past) and the last known pose was reused. Perception is
+  unaffected — it transforms with the camera's own transform at the image stamp — which is the
+  practical reason to read TF at the stamp instead of reusing the robot pose.
+* **Two wiring bugs were found here and fixed** (run 10): dropping `create_subscription()`'s
+  return value unsubscribes immediately, and subscription handles held in file scope are
+  destroyed after `rclcpp::shutdown()`, which turns a deliberate `exit 130` into an abort with
+  status 250.
+* **Not measured:** the depth ring buffer's tolerance path (every observation in runs 11 and 12
+  matched a depth frame exactly), a missing `CameraInfo` or depth frame (never forced), and the
+  "no detector running" path (seen only by accident in run 10, where it logged the intended
+  error and the search carried on).
+
 ---
 
 ## F. Reproducibility and evidence
@@ -662,6 +707,34 @@ W1 (1.00, 2.50) free with no occupied or unknown cell within 3 m, W2 (−12.83, 
 as expected: person 1 at (1, −1) is an occupied cell of the map itself, person 2 at (−12, 15)
 is free with an occupied cell 0.12 m away.
 
+### Stage 5 runs (10–12)
+
+```bash
+# terminal 1: the simulation (as in the stage-3 block), then the detector
+source /opt/ros/jazzy/setup.bash && source MRTP/install/setup.bash
+PYTHONPATH=/.venv/lib/python3.12/site-packages:$PYTHONPATH \
+  ros2 run detector detector --ros-args -p weights:=/tmp/yolo/yolo26n.pt > /tmp/det.log 2>&1 &
+
+# terminal 2: the search, from the launch pose (teleport and /initialpose as above)
+cd CSE180 && source /opt/ros/jazzy/setup.bash && source install/setup.bash
+ros2 run search search --ros-args -p use_sim_time:=true > /tmp/run12.log 2>&1; echo $?
+```
+
+Per viewpoint the log must contain, in this order:
+
+```
+Observation at arrival at waypoint 1/2: 1 detection(s) in the newest array (stamp …, 0.00 s old)
+  box (97.7, 81.0) score 0.787, depth 3.43 m -> map (1.21, -0.95)
+Observation at arrival at waypoint 1/2: best estimate map (1.21, -0.95), 0.21 m from known
+person 1 (1.00, -1.00) -- within the 0.5 m target.
+…
+Observation at after the spin at waypoint 1/2: the detector saw nobody in that frame.
+```
+
+`ros2 node info /search` is the quick check that the three subscriptions exist: without them the
+node logs the "no /detector/detections message received" error at every viewpoint, which is what
+run 10 did.
+
 **Evidence that is gone.** The run logs and the simulation log live in the container's `/tmp`
 (`stage3_sim.log`, `stage3_run*.log`, `run4.log`–`run6.log`, `run8_gate.log`, `run9.log`,
 `sim2.log`, `probe.csv`, `probe2.csv`) and are not committed; the tables in section A quote
@@ -695,11 +768,11 @@ them (`run7.log` for the repeat in the run 5 row).
    nothing is found. Measured in the warehouse with the robot at viewpoint 1: one person at
    3.5 m (score 0.762), none facing the other way, camera 9.2–9.8 Hz while inference runs,
    exit 0 on Ctrl+C. Package record: `CSE180/src/detector/README.md`.
-3. **Stage 5 — stationary depth localisation.** Subscribe detections, depth and `CameraInfo`;
-   back-project with `K`; transform to `map` with a bounded lookup at the image stamp (the TF
-   buffer and the map-frame pose plumbing already exist in this stage); print the estimate
-   against person 1's known world coordinates and check the ~0.5 m target while stationary and
-   after a `Spin`.
+3. **Stage 5 — done**: `search` subscribes to the detector's arrays, the depth image and
+   `CameraInfo`, back-projects the box centre with `K` and transforms it into `map` at the image
+   stamp — once on arrival at each viewpoint, once after the turn. Measured against the known
+   people: 0.21 m (person 1) and 0.19 m (person 2) in run 12, both inside the 0.5 m target; the
+   post-turn array is empty by geometry, not by failure (section E).
 4. **Stage 6 — merging and markers.** 0.6 m association, running average, distinct
    observation counting, tentative vs confirmed, `MarkerArray`.
 5. **Stage 7 — integration**, perception live during navigation, return home, final report.
@@ -711,7 +784,7 @@ them (`run7.log` for the repeat in the run 5 row).
 
 ## Code provenance and reuse
 
-### Reused in this stage
+### Reused in stage 3 (navigation)
 
 Paths are relative to the `CSE180` workspace root or to the course repository root, as named.
 
@@ -730,6 +803,18 @@ re-implemented for map-frame poses and for the Navigator, and each is marked in 
 What `search` adds is the deadline/cancel handling, the bounded readiness gate and the
 map-frame waypoint plan, none of which exists in the labs.
 
+### Reused in stage 5 (perception)
+
+`perception.cpp` is new code; these pieces come from this project's own earlier work.
+
+| Kind | Source | Name / block | What it does | Why appropriate | Changes |
+|---|---|---|---|---|---|
+| Code, adapted | `CSE180/src/search/src/search.cpp` (this package, stage 3) | `refresh_robot_pose()`: one `lookupTransform`, warn once on failure, log recovery | A TF lookup whose failure does not flood the log. | The same shape, already used here for `map ← base_link`. | Looks up `map ← oakd_rgb_camera_optical_frame` **at the image stamp**, and without a timeout: the thread that asks is the thread that fills the buffer, so a blocking lookup could never succeed (`tf2_ros` logs an ERROR for asking — that is what run 11 did before the change). |
+| Code, adapted | `docs/experiments/capture_frame.py` | `np.frombuffer(bytes(img.data), dtype=np.uint8).reshape(img.height, img.width, 3)` and the loop that waits for a depth frame carrying the image's exact stamp | Decode a `sensor_msgs/Image` without `cv_bridge`, and pair two frames by stamp. | Both were verified against this camera in section C, and the exact-stamp pairing is the property the whole stage depends on. | Depth is `32FC1`, so `float32` into a 20-frame ring buffer with a ±60 ms tolerance instead of waiting for one pair; the buffer is keyed by stamp because the array arrives up to 0.5 s after the frame. |
+| Idea, adapted | `docs/experiments/yolo_ladder.py` | the depth cross-check block: 16 × 8 px patch at the box centre, drop non-finite and non-positive pixels, take the median | A robust depth for a box. | It is the sampling that put the depth error at ±0.1 m for these distances (section D), so reusing it keeps the stage-5 number comparable with that measurement. | `std::vector` + `std::nth_element` instead of numpy; the median is back-projected instead of being printed next to the expected distance. |
+| Structural pattern | `scout.cpp`, via the "planned reuse" table of the stage-3 record | `tf2::doTransform(PointStamped, …)` on a once-looked-up transform; `scan_callback()`'s "store the newest sample only" | Transform a point with a transform read once; keep only the newest message. | Both were listed for this stage when `search` was written, and both fit unchanged. | The stored samples are the newest detection array plus a depth ring buffer; the transform is applied to the back-projected pixel at the image stamp. |
+| Structural pattern | `capture_frame.py`, `inspect_cam.py` | `QoSProfile(depth=1, RELIABLE, VOLATILE, KEEP_LAST)` on the camera topics | Subscribing to the simulated camera. | These are the profiles measured to work against it. | Depth is BEST_EFFORT here (a reliable consumer slowed the camera to 7.7 Hz — measured in `src/detector`); detections use `QoS(5)`, `CameraInfo` `QoS(1)`. |
+
 ### Structural patterns followed (not code reuse)
 
 | Pattern | Where it comes from | Note |
@@ -743,21 +828,23 @@ map-frame waypoint plan, none of which exists in the labs.
 
 | Kind | Source | Name / block | What it does | Planned change | Why |
 |---|---|---|---|---|---|
-| Adapted block | `CSE180/src/scout/src/scout.cpp` | `scan_callback()` (store the newest sample only) and `tf2::doTransform(PointStamped, …)` | Latest-sample storage and point transformation. | Input becomes `Detection2DArray` + depth + `CameraInfo`, and the transform is applied to a back-projected point at the image stamp instead of a laser point. | The "callback stores, state machine computes" split is what keeps perception off the Navigator's spins. |
-| Idea only | `scout.cpp` | `D_PARK` stopping distance, `closest_distance` search loop | Stop at a fixed distance from the target. | Not planned for reuse: `search` has no reason to approach a person in stage 5–7; it observes from the viewpoint. | Prevents copying steering logic the project does not need. |
-| None (new work) | — | — | — | Depth ring buffer keyed by stamp, back-projection, person association/merging, `MarkerArray`, `vision_msgs` plumbing, the detector node. | No lab contains anything equivalent. |
+| Idea only | `scout.cpp` | `D_PARK` stopping distance, `closest_distance` search loop | Stop at a fixed distance from the target. | Not planned for reuse: `search` has no reason to approach a person in stages 5–7; it observes from the viewpoint. | Prevents copying steering logic the project does not need. |
+| None (new work) | — | — | — | 0.6 m association, running average, distinct-observation counting, `MarkerArray`. | Still nothing in the labs or the experiments to reuse. |
 
 ### New code that the project genuinely needs
 
-Written in this stage: the search state machine with its send/wait states, the deadline and
-cancel handling (`wait_for_task`), the bounded Nav2 readiness gate, the map-frame waypoint
-table, pose refresh from TF, the SIGINT/SIGTERM handling (`on_interrupt`, `stop_requested`) and
-the summary accounting. None of it comes from the labs.
+Written in stage 3: the search state machine with its send/wait states, the deadline and cancel
+handling (`wait_for_task`), the bounded Nav2 readiness gate, the map-frame waypoint table, pose
+refresh from TF, the SIGINT/SIGTERM handling (`on_interrupt`, `stop_requested`) and the summary
+accounting. None of it comes from the labs.
 
-Still to write, each only in the stage that needs it: depth ring buffer keyed by stamp
-(exact-match then tolerance), back-projection, person observation estimation and merging
-(0.6 m association, running average, distinct-observation counting), `MarkerArray`
-publication, `vision_msgs` plumbing, and the detector node.
+Written in stage 5: the depth ring buffer keyed by stamp, the box-centre depth sampling, the
+back-projection and stamp-time transform, the accuracy comparison against the known people that
+the log prints, the subscription lifetime handling (`attach()`/`detach()`) and the
+warn-once/explain-every-empty-result logging.
+
+Still to write, each only in the stage that needs it: person merging (0.6 m association,
+running average, distinct-observation counting) and `MarkerArray` publication.
 
 ---
 
@@ -769,13 +856,15 @@ publication, `vision_msgs` plumbing, and the detector node.
   `Navigator` so its blocking calls never collide with a spinning executor, handles
   SIGINT/SIGTERM itself, and destroys the `Navigator` before `rclcpp::shutdown()`, so the
   destructor's `CancelTask()` still runs on a valid context.
-* **The observation step** — a new `START_LOOK`/`WAIT_LOOK` pair replaces the current
-  `SEND_SPIN`/`WAIT_SPIN` when perception arrives; the spin stays part of it.
-* **RGB / depth / `CameraInfo` subscriptions** — on the `search` node (or the detector's
-  arrays), callbacks that only store the newest messages, as `scan_callback()` does in
-  `scout.cpp`. They must not live on the Navigator's node.
-* **Inference** — a ~2 Hz timer in the detector node (2 Hz ≈ 500 ms budget, against the
-  measured 222–318 ms for `yolo26n` at `imgsz=480`).
-* **Back-projection** — at the observation step, using the latest `CameraInfo` and a bounded
-  timestamped `map ← optical_frame` lookup; the TF buffer itself already exists here.
+* **The observation step** — in place as a `perception::report()` call at two points of the
+  existing state machine (on arrival at a waypoint, and after its spin), rather than as extra
+  states: a snapshot needs no state of its own. Observing *during* the turn is what will need
+  one, and that belongs with the merging work.
+* **RGB / depth / `CameraInfo` subscriptions** — in `perception.cpp`, on the `search` node,
+  callbacks that only store the newest messages and a stamp-keyed depth buffer, as
+  `scan_callback()` does in `scout.cpp`. They do not live on the Navigator's node.
+* **Inference** — done in the `detector` package (`src/detector`), a ~2 Hz timer against the
+  measured 222–318 ms for `yolo26n` at `imgsz=480`; `search` consumes its arrays.
+* **Back-projection** — done at the observation step, with the latest `CameraInfo` and a
+  `map ← optical_frame` lookup at the image stamp.
 * **Merging and markers** — free functions next to `search.cpp` when stage 6 starts.
