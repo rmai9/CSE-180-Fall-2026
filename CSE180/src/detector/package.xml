@@ -9,9 +9,12 @@
 
   <buildtool_depend>ament_python</buildtool_depend>
 
-  <!-- Only what the code uses so far: rclpy. sensor_msgs (camera frames) and
-       vision_msgs (the detections) are added in the step that uses them. -->
+  <!-- Only what the code uses so far: rclpy, sensor_msgs (camera frames) and
+       vision_msgs (the detections). cv_bridge and ultralytics are added in the step
+       that uses them. -->
   <exec_depend>rclpy</exec_depend>
+  <exec_depend>sensor_msgs</exec_depend>
+  <exec_depend>vision_msgs</exec_depend>
 
   <export>
     <build_type>ament_python</build_type>
