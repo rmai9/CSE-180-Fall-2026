@@ -29,9 +29,11 @@ stages do not have to rediscover them.
 6. gives every goal a deadline, `30 s + 3 × distance / 0.25 m/s` clamped to 120–600 s, and
    cancels it with `CancelTask()` on expiry, reporting `deadline expired` separately from
    `aborted by Nav2`, `canceled` and an unknown result code;
-7. while it waits, places every person box from `discover` (`/detections`) in the map with
-   the **lidar** as distance source, merges sightings within 1 m, and counts a candidate as
-   a person after 2 sightings (D.9);
+7. while it waits, places every person box from `discover` (`/detections`) in the map. The
+   **depth image** is the distance source, as the assignment specifies, and is cross-checked
+   against the **lidar**, which is used whenever the two disagree by more than 0.5 m.
+   Sightings within M = 0.6 m are merged, and a candidate counts as a person after 2
+   sightings (D.9);
 8. logs a summary line, the people found with their map positions, and exits.
 
 `launch/search.launch.py` starts `discover` and `search` together.
@@ -524,29 +526,32 @@ Either rule would have rejected both edge boxes. Recommended for step 13: drop b
 Single tour, single run: scores of other objects in other lighting or viewpoints were not
 measured.
 
-### D.9 Person localisation with the lidar (plan step 13)
+### D.9 Person localisation: depth image, cross-checked with the lidar (plan step 13)
 
-**Method** (`project_detections()` in `src/search.cpp`):
-1. For each `/detections` message, take the `/scan` closest in time to the image
-   (≤ 0.06 s apart; scans are 10 Hz).
-2. Express the scan points in the camera frame at the image stamp. This uses TF's
-   time-travel lookup through `map`, which handles robot motion between scan and image.
-3. Keep the points whose pixel column (`fx·x/z + cx`) falls inside the box.
-4. Take the nearest cluster: the returns up to 0.30 m behind the nearest one.
-5. Place the cluster's centroid in the map.
+**Current method** (`project_detections()` in `src/search.cpp`):
+* **Depth (primary, as specified):** the median of the finite depths in the central
+  50 % × 30 % of the box, from the depth image with the same stamp. It is back-projected with
+  `fx, fy, cx, cy` and transformed to `map` at the image stamp.
+* **Lidar (cross-check):**
+  1. Take the `/scan` closest in time to the image (≤ 0.06 s apart).
+  2. Express its points in the camera frame at the image stamp. This uses TF's time-travel
+     lookup through `map`.
+  3. Keep the points whose pixel column falls inside the box.
+  4. Take the nearest cluster: the returns up to 0.30 m behind the nearest one.
+  5. Place its centroid in the map.
 
-`rplidar_link` is mounted turned +90° relative to `base_link` (beam 0 points left), so the
-code always goes through TF and never uses a fixed beam index.
+  `rplidar_link` is mounted turned +90° relative to `base_link`, so the code always goes
+  through TF and never uses a fixed beam index.
+* **Choice:**
+  * both within 0.5 m of each other: the depth point;
+  * further apart: **the lidar point**, logged with both distances;
+  * only one available: that one.
+* **Rejected:** neither available, or implied height (box height × range / fy) > 2.2 m, or
+  < 1.2 m when the box is not cut off at the top or bottom (D.8).
+* **Merging:** sightings merge into a candidate within **M = 0.6 m** (the assignment's
+  value), with a running average. A candidate becomes a person at 2 sightings.
 
-Rejected boxes:
-* no lidar return inside the box, or nearest return > 10 m;
-* implied height (box height × range / fy) > 2.2 m, or < 1.2 m when the box is not cut off at
-  the top or bottom (D.8).
-
-Placed sightings merge into a candidate within 1 m. A candidate becomes a person at 2
-sightings.
-
-**Why lidar, not depth (live test):** I teleported the robot to 11 poses and compared each
+**Why the lidar cross-check (live test):** I teleported the robot to 11 poses and compared each
 estimate with Gazebo truth (`docs/experiments/lidar_vs_depth.py`, `lidar_vs_depth.csv`).
 
 | Case | Lidar map error | Depth map error |
@@ -558,7 +563,7 @@ estimate with Gazebo truth (`docs/experiments/lidar_vs_depth.py`, `lidar_vs_dept
 The lidar is 0.19 m above the floor (shins) with 1° between beams. Beyond ~4 m it often
 returns only 1 point on a leg, which was still enough in every test.
 
-**Tour result** (default settings, `conf_threshold` 0.5):
+**Tour result, lidar-only version** (default settings, `conf_threshold` 0.5, merge radius 1 m; superseded by the depth + lidar version below):
 
 | | Map position | Error vs truth | Sightings | Best score |
 |---|---|---|---|---|
@@ -570,6 +575,12 @@ Other numbers from the tour:
   0 with no matching scan, 0 with no transform.
 * No false people, and no single sightings left over.
 * 2/2 waypoints, home within 0.03 m.
+
+**Depth + lidar version, person 1 check** (robot started at waypoint 1, ran the spin there,
+then stopped): person 1 at **(1.12, −0.94), 0.13 m** from the truth. Both boxes processed
+during the 2 s spin had depth and lidar agreeing. The disagreement branch was not exercised
+in this short run; the live test above shows the case it handles. The full tour has not been
+re-run with this version.
 
 **Spinning bug found and fixed on the way.** The first tour placed 0 of 71 boxes: every one
 failed its transform lookup. `rclcpp::spin_some()` takes at most one message per subscription

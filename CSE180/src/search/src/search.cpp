@@ -3,7 +3,8 @@
 // The robot drives a short list of map-frame viewpoints, turns once at each of
 // them, and drives back to the pose it saved at startup. While it does, every
 // person box from the discover node (/detections) is placed in the map using the
-// lidar for distance (docs/discover_plan.md, step 13), and nearby sightings are
+// depth image for distance, cross-checked against the lidar (docs/discover_plan.md,
+// step 13), and nearby sightings are
 // merged into person candidates. Markers arrive in a later stage.
 //
 // Shape: one node named "search" created in main(), plus the course Navigator
@@ -12,6 +13,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstring>
 #include <deque>
 #include <limits>
 #include <vector>
@@ -31,6 +33,7 @@
 #include <geometry_msgs/msg/transform_stamped.hpp>
 
 #include <sensor_msgs/msg/camera_info.hpp>
+#include <sensor_msgs/msg/image.hpp>
 #include <sensor_msgs/msg/laser_scan.hpp>
 #include <vision_msgs/msg/detection2_d_array.hpp>
 
@@ -112,33 +115,46 @@ void spin_node()
 }
 
 // ---------------------------------------------------------------------------
-// People: /detections box -> map position, with the lidar as distance source.
+// People: /detections box -> map position. Depth image as the distance source
+// (as the assignment specifies), the lidar as a cross-check.
 //
-// Why lidar and not the depth image (docs/discover_plan.md, step 13): in a live
-// test the two agreed within 0.2 m on whole people, but for a person cut off by
-// the image edge 1.5 m away the depth inside the box came from the wall behind
-// and put them 10 m off; the lidar was 0.06 m off. The lidar plane is 0.19 m
+// Depth: median of the finite depths in the central 50 % x 30 % of the box, in
+// the depth image with the same stamp (RGB and depth stamps are identical);
+// back-projected with fx, fy, cx, cy; transformed to map at the image stamp.
+//
+// Lidar: take the scan closest in time to the image, express its points in the
+// camera frame at the image stamp (TF time travel through the map frame, so
+// robot motion between scan and image is accounted for), keep the points whose
+// pixel column falls inside the box, and use the nearest cluster of them.
+// rplidar_link is mounted turned +90 deg relative to base_link, so beam index
+// zero is not straight ahead: always go through TF. The lidar plane is 0.19 m
 // high (shins), 1 degree between beams.
 //
-// For one box: take the scan closest in time to the image, express its points
-// in the camera frame at the image stamp (TF time travel through the map frame,
-// so robot motion between scan and image is accounted for), keep the points
-// whose pixel column falls inside the box, and use the nearest cluster of them.
-// rplidar_link is mounted turned +90 deg relative to base_link, so beam index
-// zero is not straight ahead: always go through TF.
+// Why both (docs/discover_plan.md, step 13): in a live test against Gazebo
+// truth they agreed within 0.2 m on whole people, but for a person cut off by
+// the image edge 1.5 m away the depth inside the box came from the wall behind
+// and put them 10 m off, while the lidar was 0.06 m off. So when the two
+// disagree by more than CROSS_CHECK_TOLERANCE the lidar is used: a lidar return
+// inside the box's columns is a direct range measurement, while the depth median
+// can come from the background beside or behind a partly visible person. With
+// only one of them available, that one is used.
 // ---------------------------------------------------------------------------
 const std::string DETECTIONS_TOPIC = "detections";
 const std::string SCAN_TOPIC = "/scan";
 const std::string CAMERA_INFO_TOPIC = "/rgbd_camera/camera_info";
+const std::string DEPTH_TOPIC = "/rgbd_camera/depth_image";
 
 const double SCAN_MATCH_TOLERANCE = 0.06;  // s between image and scan stamps (scan at 10 Hz)
-const double PENDING_TIMEOUT = 1.0;        // s of wall clock to wait for TF / a matching scan
+const double PENDING_TIMEOUT = 1.0;        // s of wall clock to wait for TF / depth / a scan
+const double DEPTH_BOX_WIDTH = 0.50;       // central fraction of the box used for depth
+const double DEPTH_BOX_HEIGHT = 0.30;
+const double CROSS_CHECK_TOLERANCE = 0.5;  // m between the depth and lidar map points
 const double CLUSTER_DEPTH = 0.30;         // m behind the nearest return that still counts
 const double MAX_PERSON_RANGE = 10.0;      // m; detection range measured up to 9.5 m (step 11)
 // Implied height = box height * range / fy. Step 12: real people 1.27-1.83 m, chairs ~1.0 m.
 const double MIN_PERSON_HEIGHT = 1.2;      // m, only checked when the box is not cut off
 const double MAX_PERSON_HEIGHT = 2.2;      // m
-const double MERGE_RADIUS = 1.0;           // m between sightings of the same person
+const double MERGE_RADIUS = 0.6;           // m between sightings of the same person (M)
 const int CONFIRM_SIGHTINGS = 2;           // sightings before a candidate counts as a person
 
 struct Pending
@@ -160,14 +176,17 @@ struct PersonCandidate
 struct ProjectionStats
 {
   std::size_t boxes = 0;
-  std::size_t placed = 0;
-  std::size_t no_lidar = 0;      // no return inside the box's columns, or too far
+  std::size_t agreed = 0;        // depth and lidar within tolerance: depth used
+  std::size_t disagreed = 0;     // both present but apart: lidar used
+  std::size_t depth_only = 0;    // no usable lidar return
+  std::size_t lidar_only = 0;    // no finite depth in the box
+  std::size_t no_range = 0;      // neither
   std::size_t bad_height = 0;    // implied height not a person's
-  std::size_t no_scan = 0;       // no scan close enough in time
-  std::size_t no_tf = 0;         // transform not available in time
+  std::size_t no_tf = 0;         // depth image or transform not available in time
 };
 
 std::deque<sensor_msgs::msg::LaserScan::ConstSharedPtr> scans;
+std::deque<sensor_msgs::msg::Image::ConstSharedPtr> depth_images;
 std::deque<Pending> pending_detections;
 sensor_msgs::msg::CameraInfo::ConstSharedPtr camera_info;
 std::vector<PersonCandidate> candidates;
@@ -300,18 +319,61 @@ void add_sighting(const rclcpp::Node::SharedPtr & node, double x, double y, floa
   }
 }
 
-enum class Projection { DONE, RETRY, DROPPED };
+enum class Projection { DONE, RETRY };
 
-// Place every box of one /detections message. RETRY: the transform or the
-// matching scan is not here yet.
+// Median of the finite depths in the central part of a box, or NaN.
+double box_depth(const sensor_msgs::msg::Image & depth, double u, double v, double w, double h)
+{
+  const int x0 = std::max(0, static_cast<int>(u - DEPTH_BOX_WIDTH * w / 2.0));
+  const int x1 = std::min(static_cast<int>(depth.width) - 1, static_cast<int>(u + DEPTH_BOX_WIDTH * w / 2.0));
+  const int y0 = std::max(0, static_cast<int>(v - DEPTH_BOX_HEIGHT * h / 2.0));
+  const int y1 = std::min(static_cast<int>(depth.height) - 1, static_cast<int>(v + DEPTH_BOX_HEIGHT * h / 2.0));
+
+  std::vector<float> values;
+  for (int y = y0; y <= y1; ++y) {
+    for (int x = x0; x <= x1; ++x) {
+      float d;
+      std::memcpy(&d, &depth.data[y * depth.step + x * sizeof(float)], sizeof(float));
+      if (std::isfinite(d) && d > 0.0f) {  // invalid pixels are +inf
+        values.push_back(d);
+      }
+    }
+  }
+  if (values.empty()) {
+    return std::numeric_limits<double>::quiet_NaN();
+  }
+  std::nth_element(values.begin(), values.begin() + values.size() / 2, values.end());
+  return values[values.size() / 2];
+}
+
+// Place every box of one /detections message. RETRY: the depth image, a
+// transform or a scan that may still arrive is not here yet.
 Projection project_detections(
   const rclcpp::Node::SharedPtr & node, const vision_msgs::msg::Detection2DArray & msg)
 {
-  if (!camera_info || scans.empty()) {
+  if (!camera_info) {
     return Projection::RETRY;
   }
 
-  // The scan closest in time to the image.
+  // The depth image with the same stamp (RGB and depth stamps are identical).
+  sensor_msgs::msg::Image::ConstSharedPtr depth;
+  for (const auto & image : depth_images) {
+    if (image->header.stamp == msg.header.stamp) {
+      depth = image;
+      break;
+    }
+  }
+  if (!depth) {
+    return Projection::RETRY;
+  }
+  if (depth->encoding != "32FC1" || depth->is_bigendian) {
+    RCLCPP_ERROR_ONCE(
+      node->get_logger(), "Depth image encoding %s is not 32FC1; depth not used.",
+      depth->encoding.c_str());
+    depth.reset();
+  }
+
+  // The scan closest in time to the image; none if it is too far from the image.
   const double image_time = stamp_seconds(msg.header.stamp);
   sensor_msgs::msg::LaserScan::ConstSharedPtr scan;
   double best_dt = std::numeric_limits<double>::infinity();
@@ -323,22 +385,26 @@ Projection project_detections(
     }
   }
   if (best_dt > SCAN_MATCH_TOLERANCE) {
-    // A later scan may still arrive; once one newer than the image exists, give up.
-    if (stamp_seconds(scans.back()->header.stamp) < image_time) {
+    // A later scan may still arrive; once one newer than the image exists, go on without.
+    if (scans.empty() || stamp_seconds(scans.back()->header.stamp) < image_time) {
       return Projection::RETRY;
     }
-    projection_stats.no_scan += msg.detections.size();
-    return Projection::DROPPED;
+    scan.reset();
   }
 
+  tf2::Transform map_from_camera;
   tf2::Transform camera_from_lidar;
   tf2::Transform map_from_lidar;
   try {
-    camera_from_lidar = to_tf2(tf_buffer->lookupTransform(
-      msg.header.frame_id, msg.header.stamp,
-      scan->header.frame_id, scan->header.stamp, MAP_FRAME).transform);
-    map_from_lidar = to_tf2(tf_buffer->lookupTransform(
-      MAP_FRAME, scan->header.frame_id, scan->header.stamp).transform);
+    map_from_camera = to_tf2(tf_buffer->lookupTransform(
+      MAP_FRAME, msg.header.frame_id, msg.header.stamp).transform);
+    if (scan) {
+      camera_from_lidar = to_tf2(tf_buffer->lookupTransform(
+        msg.header.frame_id, msg.header.stamp,
+        scan->header.frame_id, scan->header.stamp, MAP_FRAME).transform);
+      map_from_lidar = to_tf2(tf_buffer->lookupTransform(
+        MAP_FRAME, scan->header.frame_id, scan->header.stamp).transform);
+    }
   } catch (const tf2::TransformException & ex) {
     last_projection_tf_error = ex.what();
     return Projection::RETRY;
@@ -347,24 +413,28 @@ Projection project_detections(
   const double fx = camera_info->k[0];
   const double cx = camera_info->k[2];
   const double fy = camera_info->k[4];
+  const double cy = camera_info->k[5];
   const double image_height = camera_info->height;
 
-  // Scan returns in the lidar frame and their pixel column (or -1 behind the camera).
+  // Scan returns in the lidar frame and their pixel column.
   struct Return { tf2::Vector3 point; double range; double column; };
   std::vector<Return> returns;
-  returns.reserve(scan->ranges.size());
-  for (std::size_t i = 0; i < scan->ranges.size(); ++i) {
-    const double r = scan->ranges[i];
-    if (!std::isfinite(r) || r < scan->range_min || r > scan->range_max) {
-      continue;
-    }
-    const double angle = scan->angle_min + static_cast<double>(i) * scan->angle_increment;
-    const tf2::Vector3 point(r * std::cos(angle), r * std::sin(angle), 0.0);
-    const tf2::Vector3 in_camera = camera_from_lidar * point;
-    if (in_camera.z() > 0.05) {
-      returns.push_back({point, r, fx * in_camera.x() / in_camera.z() + cx});
+  if (scan) {
+    returns.reserve(scan->ranges.size());
+    for (std::size_t i = 0; i < scan->ranges.size(); ++i) {
+      const double r = scan->ranges[i];
+      if (!std::isfinite(r) || r < scan->range_min || r > scan->range_max) {
+        continue;
+      }
+      const double angle = scan->angle_min + static_cast<double>(i) * scan->angle_increment;
+      const tf2::Vector3 point(r * std::cos(angle), r * std::sin(angle), 0.0);
+      const tf2::Vector3 in_camera = camera_from_lidar * point;
+      if (in_camera.z() > 0.05) {
+        returns.push_back({point, r, fx * in_camera.x() / in_camera.z() + cx});
+      }
     }
   }
+  const tf2::Vector3 camera_in_map = map_from_camera.getOrigin();
 
   for (const auto & detection : msg.detections) {
     ++projection_stats.boxes;
@@ -375,32 +445,80 @@ Projection project_detections(
     const float score = detection.results.empty() ? 0.0f :
       static_cast<float>(detection.results[0].hypothesis.score);
 
+    // Depth estimate: pinhole back-projection of the box centre at the median depth.
+    bool have_depth = false;
+    tf2::Vector3 depth_map;
+    if (depth) {
+      const double z = box_depth(*depth, u, v, w, h);
+      if (std::isfinite(z) && z <= MAX_PERSON_RANGE) {
+        const tf2::Vector3 in_camera((u - cx) * z / fx, (v - cy) * z / fy, z);
+        depth_map = map_from_camera * in_camera;
+        have_depth = true;
+      }
+    }
+
+    // Lidar estimate: nearest cluster of returns inside the box's columns.
+    bool have_lidar = false;
+    tf2::Vector3 lidar_map;
     double nearest = std::numeric_limits<double>::infinity();
     for (const Return & ret : returns) {
       if (ret.column >= u - w / 2.0 && ret.column <= u + w / 2.0) {
         nearest = std::min(nearest, ret.range);
       }
     }
-    if (!std::isfinite(nearest) || nearest > MAX_PERSON_RANGE) {
-      ++projection_stats.no_lidar;
+    if (std::isfinite(nearest) && nearest <= MAX_PERSON_RANGE) {
+      tf2::Vector3 sum(0.0, 0.0, 0.0);
+      int count = 0;
+      for (const Return & ret : returns) {
+        if (ret.column >= u - w / 2.0 && ret.column <= u + w / 2.0 &&
+          ret.range <= nearest + CLUSTER_DEPTH)
+        {
+          sum += ret.point;
+          ++count;
+        }
+      }
+      lidar_map = map_from_lidar * (sum / count);
+      have_lidar = true;
+    }
+
+    // Choose: depth when the lidar agrees or is missing, the lidar otherwise.
+    auto planar_from_camera = [&](const tf2::Vector3 & p) {
+        return std::hypot(p.x() - camera_in_map.x(), p.y() - camera_in_map.y());
+      };
+    tf2::Vector3 chosen;
+    const char * source = "";
+    if (have_depth && have_lidar) {
+      const double gap = std::hypot(depth_map.x() - lidar_map.x(), depth_map.y() - lidar_map.y());
+      if (gap <= CROSS_CHECK_TOLERANCE) {
+        chosen = depth_map;
+        source = "depth (lidar agrees)";
+        ++projection_stats.agreed;
+      } else {
+        chosen = lidar_map;
+        source = "lidar (depth disagrees)";
+        ++projection_stats.disagreed;
+        RCLCPP_INFO(
+          node->get_logger(),
+          "Depth and lidar disagree by %.2f m for a box at u=%.0f (score %.2f): using the lidar "
+          "(depth %.2f m, lidar %.2f m from the camera).",
+          gap, u, score, planar_from_camera(depth_map), planar_from_camera(lidar_map));
+      }
+    } else if (have_depth) {
+      chosen = depth_map;
+      source = "depth only";
+      ++projection_stats.depth_only;
+    } else if (have_lidar) {
+      chosen = lidar_map;
+      source = "lidar only";
+      ++projection_stats.lidar_only;
+    } else {
+      ++projection_stats.no_range;
       continue;
     }
 
-    tf2::Vector3 sum(0.0, 0.0, 0.0);
-    int count = 0;
-    for (const Return & ret : returns) {
-      if (ret.column >= u - w / 2.0 && ret.column <= u + w / 2.0 &&
-        ret.range <= nearest + CLUSTER_DEPTH)
-      {
-        sum += ret.point;
-        ++count;
-      }
-    }
-    const tf2::Vector3 in_map = map_from_lidar * (sum / count);
-    const double range = (sum / count).length();
-
     // A box cut off at the top or bottom shows only part of the person, so its
     // implied height is a lower bound: only the upper limit applies then.
+    const double range = (chosen - camera_in_map).length();
     const double implied_height = h * range / fy;
     const bool cut_off = (v - h / 2.0) <= 1.0 || (v + h / 2.0) >= image_height - 1.0;
     if (implied_height > MAX_PERSON_HEIGHT || (!cut_off && implied_height < MIN_PERSON_HEIGHT)) {
@@ -411,11 +529,10 @@ Projection project_detections(
       continue;
     }
 
-    ++projection_stats.placed;
     RCLCPP_DEBUG(
-      node->get_logger(), "Person box score %.2f at %.2f m -> map x=%.2f y=%.2f (%d returns).",
-      score, range, in_map.x(), in_map.y(), count);
-    add_sighting(node, in_map.x(), in_map.y(), score);
+      node->get_logger(), "Person box score %.2f at %.2f m -> map x=%.2f y=%.2f (%s).",
+      score, range, chosen.x(), chosen.y(), source);
+    add_sighting(node, chosen.x(), chosen.y(), score);
   }
   return Projection::DONE;
 }
@@ -608,11 +725,12 @@ void report_people(const rclcpp::Node::SharedPtr & node)
   const ProjectionStats & st = projection_stats;
   RCLCPP_INFO(
     node->get_logger(),
-    "Person boxes: %zu received, %zu placed; dropped: %zu no lidar return, "
-    "%zu implausible height, %zu no matching scan, %zu no transform.",
-    st.boxes + st.no_scan + st.no_tf, st.placed, st.no_lidar, st.bad_height,
-    st.no_scan, st.no_tf);
-  if (st.no_tf > 0) {
+    "Person boxes: %zu; placed with depth+lidar agreeing %zu, disagreeing (lidar used) %zu, "
+    "depth only %zu, lidar only %zu; dropped: %zu no range, %zu implausible height, "
+    "%zu depth image or transform missing.",
+    st.boxes + st.no_tf, st.agreed, st.disagreed, st.depth_only, st.lidar_only,
+    st.no_range, st.bad_height, st.no_tf);
+  if (st.no_tf > 0 && !last_projection_tf_error.empty()) {
     RCLCPP_WARN(
       node->get_logger(), "Last transform error: %s", last_projection_tf_error.c_str());
   }
@@ -856,6 +974,14 @@ int main(int argc, char ** argv)
   auto info_sub = node->create_subscription<sensor_msgs::msg::CameraInfo>(
     CAMERA_INFO_TOPIC, rclcpp::SensorDataQoS(),
     [](sensor_msgs::msg::CameraInfo::ConstSharedPtr msg) {camera_info = msg;});
+  auto depth_sub = node->create_subscription<sensor_msgs::msg::Image>(
+    DEPTH_TOPIC, rclcpp::SensorDataQoS(),
+    [](sensor_msgs::msg::Image::ConstSharedPtr msg) {
+      depth_images.push_back(msg);
+      while (depth_images.size() > 20) {  // 2 s at 10 Hz
+        depth_images.pop_front();
+      }
+    });
   auto detections_sub = node->create_subscription<vision_msgs::msg::Detection2DArray>(
     DETECTIONS_TOPIC, 10,
     [](vision_msgs::msg::Detection2DArray::ConstSharedPtr msg) {

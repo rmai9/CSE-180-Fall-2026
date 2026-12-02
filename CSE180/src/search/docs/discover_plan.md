@@ -22,7 +22,7 @@ search/
 **Status (2026-12-02):** All 13 steps are done. `ros2 launch search search.launch.py` runs
 the detector and the search together; on a full tour `search` placed person 1 at
 (0.89, −0.99), 0.11 m from the truth, and person 2 0.28 m off, with no false people.
-Step 13 uses the lidar instead of the depth image for distance (see its result).
+Step 13 uses the depth image for distance, with the lidar as cross-check and fallback on disagreement (see its result).
 Earlier results: range (step 11) person 1 6.5 m front / 7.5 m sideways, person 2 ≥ 9.5 m;
 threshold (step 12) 0.5.
 
@@ -561,6 +561,9 @@ transform to `map` at `header.stamp` with a ~0.2 s lookup timeout.
   For a person cut off by the image edge at 1.5 m, depth was 10.0 m off and lidar 0.06 m.
 * **Tour result:** person 1 at (0.89, −0.99), **0.11 m** off; person 2 0.28 m off. 64 of
   70 boxes placed, no false people.
+* **Revised:** depth is the primary source again, as the assignment specifies. The lidar
+  is the cross-check and is used whenever the two disagree by > 0.5 m. Merge radius set to the
+  assignment's M = 0.6 m. Person 1 check: (1.12, −0.94), 0.13 m off; full tour not re-run.
 * **Bug fixed on the way:** `rclcpp::spin_some()` took one `/tf` message per call, so stamped
   TF lookups failed. The first tour placed 0 boxes, and the same cause produced the stale pose
   log lines in steps 10 and 12. Fixed by spinning one executor with `spin_all()`.
