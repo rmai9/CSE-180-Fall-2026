@@ -35,11 +35,15 @@ INSTALL_HINT = (
     'with PYTHONPATH=/.venv/lib/python3.12/site-packages:$PYTHONPATH (README.md)'
 )
 
-# The simulated camera is RELIABLE / VOLATILE at ~10 Hz (search/README.md, section C).
-# Keep-last 1 is all this node wants: an older frame is never useful here.
+# The simulated camera publishes RELIABLE at ~10 Hz; this subscriber is deliberately
+# BEST_EFFORT, which a reliable publisher serves happily. Measured in the warehouse: with a
+# RELIABLE subscriber the camera stream fell to 7.7 Hz while the node was running, because a
+# 0.5 s inference pass blocks the single-threaded executor and the bridge then waits on the
+# reliable queue. Best-effort leaves the camera at 10 Hz for every other consumer, and a
+# frame this node misses is replaced by the next one anyway.
 CAMERA_QOS = QoSProfile(
     depth=1,
-    reliability=ReliabilityPolicy.RELIABLE,
+    reliability=ReliabilityPolicy.BEST_EFFORT,
     durability=DurabilityPolicy.VOLATILE,
     history=HistoryPolicy.KEEP_LAST,
 )
@@ -175,7 +179,17 @@ class Detector(Node):
             if self.model.names[int(box.cls[0])] != PERSON_CLASS:
                 continue
             detections.detections.append(self.make_detection(box, frame))
-        self.publisher.publish(detections)
+
+        # Ctrl+C during inference: the signal handler has already shut the context down by
+        # now, so publishing would raise and abort the shutdown with a traceback.
+        if not rclpy.ok():
+            return
+        try:
+            self.publisher.publish(detections)
+        except Exception:  # noqa: BLE001 - only tolerated once the context is gone
+            if rclpy.ok():
+                raise
+            return
 
         if self.verbose:
             self.get_logger().info(

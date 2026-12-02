@@ -75,9 +75,10 @@ the interrupt was tested once, at one point of one leg.
 ### What remains unimplemented
 
 RGB/depth subscriptions and depth buffering; back-projection and TF localisation of a
-detection; person detection, association and merging; `MarkerArray` output; the detector
-node; map-derived viewpoints (reachability, 71.6° field of view, overlapping views); a
-parameter- or file-driven waypoint list; observing while the robot is moving.
+detection; association and merging of the detector's boxes; `MarkerArray` output; map-derived
+viewpoints (reachability, 71.6° field of view, overlapping views); a parameter- or file-driven
+waypoint list; observing while the robot is moving. The detector itself is now the separate
+`detector` package (`CSE180/src/detector/README.md`); this node does not subscribe to it yet.
 
 ---
 
@@ -283,7 +284,7 @@ servers include `/navigate_to_pose`, `/navigate_through_poses`, `/spin`, `/backu
 
 ---
 
-## D. Detector experiment (external experiment — no detector ROS package exists)
+## D. Detector experiment (off-line experiment; the package built from it is `src/detector`)
 
 > **Label:** this was a standalone experiment with Python scripts and the ultralytics
 > library inside the container. It is **not** a ROS node, it is not part of this package,
@@ -689,9 +690,11 @@ them (`run7.log` for the repeat in the run 5 row).
    SIGINT/SIGTERM handling that cancels the running goal before exiting. The readiness gate's
    timeout branch is measured as well (run 8), and section E records how old the pose behind a
    printed residual is.
-2. **Stage 4 — detector ROS package** (`ament_python`) publishing `Detection2DArray` from
-   the latest frame at ~2 Hz, header copied from the source image, empty array when nothing
-   is found. Requires the `detector` package, which does not exist yet.
+2. **Stage 4 — done**: the `detector` package (`ament_python`) publishes `Detection2DArray`
+   from the latest frame at ~2 Hz, header copied from the source image, empty array when
+   nothing is found. Measured in the warehouse with the robot at viewpoint 1: one person at
+   3.5 m (score 0.762), none facing the other way, camera 9.2–9.8 Hz while inference runs,
+   exit 0 on Ctrl+C. Package record: `CSE180/src/detector/README.md`.
 3. **Stage 5 — stationary depth localisation.** Subscribe detections, depth and `CameraInfo`;
    back-project with `K`; transform to `map` with a bounded lookup at the image stamp (the TF
    buffer and the map-frame pose plumbing already exist in this stage); print the estimate
