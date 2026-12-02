@@ -9,15 +9,28 @@
 
   <buildtool_depend>ament_cmake</buildtool_depend>
 
-  <!-- Only what the code uses so far: rclcpp, the course navigation package,
-       geometry_msgs (map-frame poses) and tf2/tf2_ros (map <- base_link).
-       sensor_msgs, vision_msgs and nav_msgs are added in the stage that uses
-       them. -->
+  <!-- search node: rclcpp, the course navigation package, geometry_msgs
+       (map-frame poses) and tf2/tf2_ros (map <- base_link). -->
   <depend>rclcpp</depend>
   <depend>geometry_msgs</depend>
   <depend>tf2</depend>
   <depend>tf2_ros</depend>
   <depend>navigation</depend>
+
+  <!-- discover node: camera image in, Detection2DArray out, YOLO through
+       ONNX Runtime (ros-jazzy-onnxruntime-vendor, not in the course image:
+       install it with rosdep or apt), OpenCV 4.6 for pre/post-processing,
+       ament_index_cpp to find the installed model. -->
+  <depend>sensor_msgs</depend>
+  <depend>vision_msgs</depend>
+  <depend>cv_bridge</depend>
+  <depend>ament_index_cpp</depend>
+  <depend>onnxruntime_vendor</depend>
+  <depend>libopencv-dev</depend>
+
+  <!-- launch/search.launch.py -->
+  <exec_depend>launch</exec_depend>
+  <exec_depend>launch_ros</exec_depend>
 
   <test_depend>ament_lint_auto</test_depend>
   <test_depend>ament_lint_common</test_depend>

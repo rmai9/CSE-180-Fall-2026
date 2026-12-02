@@ -39,6 +39,17 @@ They were written for the container session (paths `/tmp/...`, ROS Jazzy image
 | `contact_sheet.py`, `contact_p2.py` | Draw `yolo11n` boxes (`imgsz=480`, `conf=0.05`) on zoomed frames; write `/tmp/cap/contact.png`, `/tmp/cap/contact_p2.png`, and 3× zooms of the 3.5 m and 8 m frames. | The visual check described in the README (boxes framing the person at 3.5 m; a small, partly occluded figure at 8 m). |
 | `yolo_result.json` | Compact JSON record of the first run on `p1_d35`: one raw detection, one person box, conf 0.380, box `[140.4, 25.7, 173.4, 137.7]` → 33 × 112 px. | A small machine-readable result record. |
 
+## Live `discover` node (plan steps 11–13)
+
+| File | What it does | Used for |
+|---|---|---|
+| `range_sweep.py` | Teleports the robot along a line toward a person (each pose first checked on the Nav2 map for a 0.35 m clear circle; blocked poses are skipped, `--dry-run` only lists poses), then scores 10 `/detections` frames per distance. Needs `discover` running. Usage in the file's docstring. | README D.7, detection range. |
+| `range_sweep.csv` | Per-frame output of the four sweeps: label, distance (m), best centred person score (0 = miss), box height (px). | README D.7 table. |
+| `record_detections.py` | Records every `/detections` box during a run and projects it into the map (depth median of the box's inner 40 %, same-stamp depth image, `map <- camera` TF at the stamp); labels it with the nearest known person and distance. | README D.8, threshold choice. |
+| `step12_detections.csv` | Output of `record_detections.py` for the `conf_threshold:=0.3` tour. | README D.8 table. |
+| `lidar_vs_depth.py` | Teleports to test poses and compares, per person box, the lidar distance (scan points projected into the box's columns, nearest cluster) and the depth-image distance with Gazebo truth. Map positions use the Gazebo robot pose, so AMCL is not involved. The edge-case poses were run from a copy with a different `POSES` list. | README D.9, the choice of lidar. |
+| `lidar_vs_depth.csv` | Per-box output of both runs (11 poses). | README D.9 table. |
+
 ## Not preserved
 
 * The weights (`*.pt`, 5–20 MB each) — deliberately not committed; they are downloadable

@@ -1,22 +1,28 @@
 // search -- final project: find the people in the warehouse map and report them.
 //
-// Stage 3 (this file): navigation-only search state machine. The robot drives a
-// short list of map-frame viewpoints, turns once at each of them, and drives back
-// to the pose it saved at startup. There is no perception yet: RGB/depth
-// processing, person merging and markers arrive in the later stages (README.md,
-// section G).
+// The robot drives a short list of map-frame viewpoints, turns once at each of
+// them, and drives back to the pose it saved at startup. While it does, every
+// person box from the discover node (/detections) is placed in the map using the
+// lidar for distance (docs/discover_plan.md, step 13), and nearby sightings are
+// merged into person candidates. Markers arrive in a later stage.
 //
 // Shape: one node named "search" created in main(), plus the course Navigator
 // created in main() and handed by reference to the free functions below. That is
 // the same structure as gotogoal/patrol/scout -- explicit state, no node subclass.
 
 #include <algorithm>
+#include <atomic>
+#include <deque>
+#include <limits>
+#include <vector>
 #include <chrono>
+#include <csignal>
 #include <cmath>
 #include <cstddef>
 #include <memory>
 #include <string>
 #include <thread>
+#include <unistd.h>
 
 #include <rclcpp/rclcpp.hpp>
 
@@ -24,7 +30,12 @@
 #include <geometry_msgs/msg/quaternion.hpp>
 #include <geometry_msgs/msg/transform_stamped.hpp>
 
+#include <sensor_msgs/msg/camera_info.hpp>
+#include <sensor_msgs/msg/laser_scan.hpp>
+#include <vision_msgs/msg/detection2_d_array.hpp>
+
 #include <tf2/exceptions.hpp>
+#include <tf2/LinearMath/Transform.h>
 #include <tf2/time.hpp>
 #include <tf2_ros/buffer.h>
 #include <tf2_ros/transform_listener.h>
@@ -83,6 +94,86 @@ bool tf_failing = false;
 
 std::shared_ptr<tf2_ros::Buffer> tf_buffer;
 
+// The one executor this node is spun by (see spin_node()).
+std::shared_ptr<rclcpp::executors::SingleThreadedExecutor> executor;
+
+// Service every queued message of this node: TF, scans, camera info, detections.
+//
+// Not rclcpp::spin_some(): it takes at most one message per subscription per
+// call. /tf carries hundreds of messages a second and this node is serviced
+// about ten times a second, so the TF buffer got a random sample of them and
+// AMCL's map -> odom was rarely in it. Latest-time lookups mostly still worked,
+// but stamped lookups failed (step 13: all 71 person boxes dropped), and the
+// "robot is 16.38 m / 24.12 m from the pose" log lines after a goal were stale
+// poses from the same cause. spin_all() drains the queues, bounded to 50 ms.
+void spin_node()
+{
+  executor->spin_all(std::chrono::milliseconds(50));
+}
+
+// ---------------------------------------------------------------------------
+// People: /detections box -> map position, with the lidar as distance source.
+//
+// Why lidar and not the depth image (docs/discover_plan.md, step 13): in a live
+// test the two agreed within 0.2 m on whole people, but for a person cut off by
+// the image edge 1.5 m away the depth inside the box came from the wall behind
+// and put them 10 m off; the lidar was 0.06 m off. The lidar plane is 0.19 m
+// high (shins), 1 degree between beams.
+//
+// For one box: take the scan closest in time to the image, express its points
+// in the camera frame at the image stamp (TF time travel through the map frame,
+// so robot motion between scan and image is accounted for), keep the points
+// whose pixel column falls inside the box, and use the nearest cluster of them.
+// rplidar_link is mounted turned +90 deg relative to base_link, so beam index
+// zero is not straight ahead: always go through TF.
+// ---------------------------------------------------------------------------
+const std::string DETECTIONS_TOPIC = "detections";
+const std::string SCAN_TOPIC = "/scan";
+const std::string CAMERA_INFO_TOPIC = "/rgbd_camera/camera_info";
+
+const double SCAN_MATCH_TOLERANCE = 0.06;  // s between image and scan stamps (scan at 10 Hz)
+const double PENDING_TIMEOUT = 1.0;        // s of wall clock to wait for TF / a matching scan
+const double CLUSTER_DEPTH = 0.30;         // m behind the nearest return that still counts
+const double MAX_PERSON_RANGE = 10.0;      // m; detection range measured up to 9.5 m (step 11)
+// Implied height = box height * range / fy. Step 12: real people 1.27-1.83 m, chairs ~1.0 m.
+const double MIN_PERSON_HEIGHT = 1.2;      // m, only checked when the box is not cut off
+const double MAX_PERSON_HEIGHT = 2.2;      // m
+const double MERGE_RADIUS = 1.0;           // m between sightings of the same person
+const int CONFIRM_SIGHTINGS = 2;           // sightings before a candidate counts as a person
+
+struct Pending
+{
+  vision_msgs::msg::Detection2DArray::ConstSharedPtr msg;
+  std::chrono::steady_clock::time_point received;
+};
+
+struct PersonCandidate
+{
+  double sum_x = 0.0;
+  double sum_y = 0.0;
+  int sightings = 0;
+  float best_score = 0.0f;
+  double x() const {return sum_x / sightings;}
+  double y() const {return sum_y / sightings;}
+};
+
+struct ProjectionStats
+{
+  std::size_t boxes = 0;
+  std::size_t placed = 0;
+  std::size_t no_lidar = 0;      // no return inside the box's columns, or too far
+  std::size_t bad_height = 0;    // implied height not a person's
+  std::size_t no_scan = 0;       // no scan close enough in time
+  std::size_t no_tf = 0;         // transform not available in time
+};
+
+std::deque<sensor_msgs::msg::LaserScan::ConstSharedPtr> scans;
+std::deque<Pending> pending_detections;
+sensor_msgs::msg::CameraInfo::ConstSharedPtr camera_info;
+std::vector<PersonCandidate> candidates;
+ProjectionStats projection_stats;
+std::string last_projection_tf_error;
+
 // Quaternion to yaw. Same formula as the odometry callback in patrol.cpp, just
 // moved into a free function.
 double yaw_of(const geometry_msgs::msg::Quaternion & orientation)
@@ -128,8 +219,8 @@ double goal_timeout_for(double distance)
 // warn-once-on-failure behaviour from scout.cpp (there the consequence was a stop
 // command; here it is skipping the update of the last known pose).
 //
-// Spin this node first: the TF buffer is only filled while it is being spun, and
-// a Navigator call spins its own node, not this one. wait_for_task() spins on
+// Spin this node first (spin_node()): the TF buffer is only filled while it is
+// being spun, and a Navigator call spins its own node, not this one. wait_for_task() spins on
 // every iteration, so a pose read straight after a task ends is current to about
 // one poll (100 ms).
 void refresh_robot_pose(const rclcpp::Node::SharedPtr & node)
@@ -160,8 +251,199 @@ void refresh_robot_pose(const rclcpp::Node::SharedPtr & node)
 
 void update_robot_pose(const rclcpp::Node::SharedPtr & node)
 {
-  rclcpp::spin_some(node);
+  spin_node();
   refresh_robot_pose(node);
+}
+
+tf2::Transform to_tf2(const geometry_msgs::msg::Transform & t)
+{
+  return tf2::Transform(
+    tf2::Quaternion(t.rotation.x, t.rotation.y, t.rotation.z, t.rotation.w),
+    tf2::Vector3(t.translation.x, t.translation.y, t.translation.z));
+}
+
+double stamp_seconds(const builtin_interfaces::msg::Time & stamp)
+{
+  return rclcpp::Time(stamp).seconds();
+}
+
+// Add one map-frame sighting to the nearest candidate within MERGE_RADIUS, or
+// start a new candidate.
+void add_sighting(const rclcpp::Node::SharedPtr & node, double x, double y, float score)
+{
+  PersonCandidate * nearest = nullptr;
+  double nearest_distance = MERGE_RADIUS;
+
+  for (PersonCandidate & candidate : candidates) {
+    const double d = std::hypot(candidate.x() - x, candidate.y() - y);
+    if (d <= nearest_distance) {
+      nearest = &candidate;
+      nearest_distance = d;
+    }
+  }
+
+  if (nearest == nullptr) {
+    candidates.emplace_back();
+    nearest = &candidates.back();
+  }
+
+  nearest->sum_x += x;
+  nearest->sum_y += y;
+  nearest->sightings += 1;
+  nearest->best_score = std::max(nearest->best_score, score);
+
+  if (nearest->sightings == CONFIRM_SIGHTINGS) {
+    RCLCPP_INFO(
+      node->get_logger(), "Person %zu confirmed at map x=%.2f y=%.2f (score %.2f).",
+      static_cast<std::size_t>(nearest - candidates.data()) + 1,
+      nearest->x(), nearest->y(), nearest->best_score);
+  }
+}
+
+enum class Projection { DONE, RETRY, DROPPED };
+
+// Place every box of one /detections message. RETRY: the transform or the
+// matching scan is not here yet.
+Projection project_detections(
+  const rclcpp::Node::SharedPtr & node, const vision_msgs::msg::Detection2DArray & msg)
+{
+  if (!camera_info || scans.empty()) {
+    return Projection::RETRY;
+  }
+
+  // The scan closest in time to the image.
+  const double image_time = stamp_seconds(msg.header.stamp);
+  sensor_msgs::msg::LaserScan::ConstSharedPtr scan;
+  double best_dt = std::numeric_limits<double>::infinity();
+  for (const auto & candidate : scans) {
+    const double dt = std::abs(stamp_seconds(candidate->header.stamp) - image_time);
+    if (dt < best_dt) {
+      best_dt = dt;
+      scan = candidate;
+    }
+  }
+  if (best_dt > SCAN_MATCH_TOLERANCE) {
+    // A later scan may still arrive; once one newer than the image exists, give up.
+    if (stamp_seconds(scans.back()->header.stamp) < image_time) {
+      return Projection::RETRY;
+    }
+    projection_stats.no_scan += msg.detections.size();
+    return Projection::DROPPED;
+  }
+
+  tf2::Transform camera_from_lidar;
+  tf2::Transform map_from_lidar;
+  try {
+    camera_from_lidar = to_tf2(tf_buffer->lookupTransform(
+      msg.header.frame_id, msg.header.stamp,
+      scan->header.frame_id, scan->header.stamp, MAP_FRAME).transform);
+    map_from_lidar = to_tf2(tf_buffer->lookupTransform(
+      MAP_FRAME, scan->header.frame_id, scan->header.stamp).transform);
+  } catch (const tf2::TransformException & ex) {
+    last_projection_tf_error = ex.what();
+    return Projection::RETRY;
+  }
+
+  const double fx = camera_info->k[0];
+  const double cx = camera_info->k[2];
+  const double fy = camera_info->k[4];
+  const double image_height = camera_info->height;
+
+  // Scan returns in the lidar frame and their pixel column (or -1 behind the camera).
+  struct Return { tf2::Vector3 point; double range; double column; };
+  std::vector<Return> returns;
+  returns.reserve(scan->ranges.size());
+  for (std::size_t i = 0; i < scan->ranges.size(); ++i) {
+    const double r = scan->ranges[i];
+    if (!std::isfinite(r) || r < scan->range_min || r > scan->range_max) {
+      continue;
+    }
+    const double angle = scan->angle_min + static_cast<double>(i) * scan->angle_increment;
+    const tf2::Vector3 point(r * std::cos(angle), r * std::sin(angle), 0.0);
+    const tf2::Vector3 in_camera = camera_from_lidar * point;
+    if (in_camera.z() > 0.05) {
+      returns.push_back({point, r, fx * in_camera.x() / in_camera.z() + cx});
+    }
+  }
+
+  for (const auto & detection : msg.detections) {
+    ++projection_stats.boxes;
+    const double u = detection.bbox.center.position.x;
+    const double v = detection.bbox.center.position.y;
+    const double w = detection.bbox.size_x;
+    const double h = detection.bbox.size_y;
+    const float score = detection.results.empty() ? 0.0f :
+      static_cast<float>(detection.results[0].hypothesis.score);
+
+    double nearest = std::numeric_limits<double>::infinity();
+    for (const Return & ret : returns) {
+      if (ret.column >= u - w / 2.0 && ret.column <= u + w / 2.0) {
+        nearest = std::min(nearest, ret.range);
+      }
+    }
+    if (!std::isfinite(nearest) || nearest > MAX_PERSON_RANGE) {
+      ++projection_stats.no_lidar;
+      continue;
+    }
+
+    tf2::Vector3 sum(0.0, 0.0, 0.0);
+    int count = 0;
+    for (const Return & ret : returns) {
+      if (ret.column >= u - w / 2.0 && ret.column <= u + w / 2.0 &&
+        ret.range <= nearest + CLUSTER_DEPTH)
+      {
+        sum += ret.point;
+        ++count;
+      }
+    }
+    const tf2::Vector3 in_map = map_from_lidar * (sum / count);
+    const double range = (sum / count).length();
+
+    // A box cut off at the top or bottom shows only part of the person, so its
+    // implied height is a lower bound: only the upper limit applies then.
+    const double implied_height = h * range / fy;
+    const bool cut_off = (v - h / 2.0) <= 1.0 || (v + h / 2.0) >= image_height - 1.0;
+    if (implied_height > MAX_PERSON_HEIGHT || (!cut_off && implied_height < MIN_PERSON_HEIGHT)) {
+      ++projection_stats.bad_height;
+      RCLCPP_DEBUG(
+        node->get_logger(), "Box at u=%.0f rejected: implied height %.2f m at %.2f m.",
+        u, implied_height, range);
+      continue;
+    }
+
+    ++projection_stats.placed;
+    RCLCPP_DEBUG(
+      node->get_logger(), "Person box score %.2f at %.2f m -> map x=%.2f y=%.2f (%d returns).",
+      score, range, in_map.x(), in_map.y(), count);
+    add_sighting(node, in_map.x(), in_map.y(), score);
+  }
+  return Projection::DONE;
+}
+
+// Called after every spin of this node: place the detections that can be placed.
+void process_detections(const rclcpp::Node::SharedPtr & node)
+{
+  const auto now = std::chrono::steady_clock::now();
+  std::deque<Pending> still_pending;
+
+  for (Pending & item : pending_detections) {
+    const Projection result = project_detections(node, *item.msg);
+    if (result != Projection::RETRY) {
+      continue;
+    }
+    if (now - item.received < std::chrono::duration<double>(PENDING_TIMEOUT)) {
+      still_pending.push_back(item);
+    } else {
+      projection_stats.no_tf += item.msg->detections.size();
+    }
+  }
+  pending_detections.swap(still_pending);
+}
+
+void spin_and_process(const rclcpp::Node::SharedPtr & node)
+{
+  spin_node();
+  process_detections(node);
 }
 
 // ---------------------------------------------------------------------------
@@ -187,6 +469,34 @@ const char * outcome_name(Outcome outcome)
   return "unknown";
 }
 
+// ---------------------------------------------------------------------------
+// Ctrl+C / SIGTERM handling.
+//
+// rclcpp's default handler shuts the context down on the first Ctrl+C. The
+// Navigator then cannot send a cancel request any more: its destructor's
+// CancelTask() threw "context is not valid", the process aborted (exit -6),
+// and Nav2 kept driving the robot to the goal (measured 2026-12-02: ~10 m in
+// the 16 s after Ctrl+C). So rclcpp's handler is disabled in main(), and the
+// handler below only records the request. Every wait loop checks running(),
+// wait_for_task() cancels the goal while the context is still valid, and
+// main() shuts rclcpp down afterwards. A second signal exits at once (130),
+// in case a blocking library call such as WaitUntilNav2Active() never returns.
+// ---------------------------------------------------------------------------
+
+volatile std::sig_atomic_t stop_signals = 0;
+
+extern "C" void on_stop_signal(int)
+{
+  if (stop_signals++ > 0) {
+    _exit(130);  // async-signal-safe; no cleanup on the second signal
+  }
+}
+
+bool running()
+{
+  return stop_signals == 0 && rclcpp::ok();
+}
+
 Outcome wait_for_task(
   Navigator & navigator, const rclcpp::Node::SharedPtr & node, double timeout_s)
 {
@@ -195,7 +505,7 @@ Outcome wait_for_task(
   const auto deadline = std::chrono::steady_clock::now() +
     std::chrono::milliseconds(static_cast<long>(timeout_s * 1000.0));
 
-  while (rclcpp::ok()) {
+  while (running()) {
     if (navigator.IsTaskComplete()) {
       switch (navigator.GetResult()) {
         case rclcpp_action::ResultCode::SUCCEEDED: return Outcome::SUCCEEDED;
@@ -205,8 +515,9 @@ Outcome wait_for_task(
       }
     }
 
-    // Keep this node's subscriptions and the TF buffer serviced while waiting.
-    rclcpp::spin_some(node);
+    // Keep this node's subscriptions and the TF buffer serviced while waiting,
+    // and place any person boxes that arrived.
+    spin_and_process(node);
 
     if (std::chrono::steady_clock::now() >= deadline) {
       RCLCPP_WARN(
@@ -217,6 +528,15 @@ Outcome wait_for_task(
     }
   }
 
+  // Stop requested (Ctrl+C / SIGTERM): cancel the goal now, while the context
+  // is still valid, so Nav2 does not keep driving after the node exits.
+  if (stop_signals > 0 && rclcpp::ok()) {
+    RCLCPP_WARN(node->get_logger(), "Stop requested: cancelling the running Nav2 task.");
+    navigator.CancelTask();
+    RCLCPP_WARN(
+      node->get_logger(), "Nav2 task cancelled (result: %s).",
+      navigator.GetResult() == rclcpp_action::ResultCode::CANCELED ? "canceled" : "other");
+  }
   return Outcome::SHUTDOWN;
 }
 
@@ -233,7 +553,7 @@ bool wait_for_nav2_services(const rclcpp::Node::SharedPtr & node, double timeout
   bool amcl_ready = false;
   bool bt_ready = false;
 
-  while (rclcpp::ok()) {
+  while (running()) {
     const auto services = node->get_service_names_and_types();
     amcl_ready = services.find("/amcl/get_state") != services.end();
     bt_ready = services.find("/bt_navigator/get_state") != services.end();
@@ -247,7 +567,7 @@ bool wait_for_nav2_services(const rclcpp::Node::SharedPtr & node, double timeout
       return true;
     }
 
-    rclcpp::spin_some(node);
+    spin_node();
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
 
     if (std::chrono::steady_clock::now() >= deadline) {
@@ -270,8 +590,8 @@ bool wait_for_robot_pose(const rclcpp::Node::SharedPtr & node, double timeout_s)
   const auto deadline = std::chrono::steady_clock::now() +
     std::chrono::milliseconds(static_cast<long>(timeout_s * 1000.0));
 
-  while (rclcpp::ok() && !robot_pose_valid) {
-    rclcpp::spin_some(node);
+  while (running() && !robot_pose_valid) {
+    spin_node();
     refresh_robot_pose(node);
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
 
@@ -281,6 +601,35 @@ bool wait_for_robot_pose(const rclcpp::Node::SharedPtr & node, double timeout_s)
   }
 
   return robot_pose_valid;
+}
+
+void report_people(const rclcpp::Node::SharedPtr & node)
+{
+  const ProjectionStats & st = projection_stats;
+  RCLCPP_INFO(
+    node->get_logger(),
+    "Person boxes: %zu received, %zu placed; dropped: %zu no lidar return, "
+    "%zu implausible height, %zu no matching scan, %zu no transform.",
+    st.boxes + st.no_scan + st.no_tf, st.placed, st.no_lidar, st.bad_height,
+    st.no_scan, st.no_tf);
+  if (st.no_tf > 0) {
+    RCLCPP_WARN(
+      node->get_logger(), "Last transform error: %s", last_projection_tf_error.c_str());
+  }
+
+  std::size_t confirmed = 0;
+  for (std::size_t i = 0; i < candidates.size(); ++i) {
+    const PersonCandidate & c = candidates[i];
+    if (c.sightings >= CONFIRM_SIGHTINGS) {
+      ++confirmed;
+      RCLCPP_INFO(
+        node->get_logger(), "  person %zu: map x=%.2f y=%.2f, %d sightings, best score %.2f",
+        i + 1, c.x(), c.y(), c.sightings, c.best_score);
+    }
+  }
+  RCLCPP_INFO(
+    node->get_logger(), "People found: %zu (plus %zu single sightings ignored).",
+    confirmed, candidates.size() - confirmed);
 }
 
 // ---------------------------------------------------------------------------
@@ -304,7 +653,7 @@ void run_search(
   double goal_timeout = MIN_GOAL_TIMEOUT;
   std::string home_status = "not attempted";
 
-  while (rclcpp::ok() && state != DONE) {
+  while (running() && state != DONE) {
     switch (state) {
       case SEND_GOAL: {
         const MapWaypoint & waypoint = WAYPOINTS[waypoint_index];
@@ -472,11 +821,15 @@ void run_search(
     "Search finished: %zu/%zu waypoints reached, %zu failed, %zu spin(s) done, home %s.",
     waypoints_reached, WAYPOINT_COUNT, waypoint_failures, spins_completed,
     home_status.c_str());
+  report_people(node);
 }
 
 int main(int argc, char ** argv)
 {
-  rclcpp::init(argc, argv);
+  // rclcpp's own signal handler is off: see on_stop_signal() for why.
+  rclcpp::init(argc, argv, rclcpp::InitOptions(), rclcpp::SignalHandlerOptions::None);
+  std::signal(SIGINT, on_stop_signal);
+  std::signal(SIGTERM, on_stop_signal);
 
   // Same shape as the lab programs: one node created in main(), used by free
   // functions. This is the usual rclcpp structure, not code from the labs.
@@ -485,8 +838,31 @@ int main(int argc, char ** argv)
   // TF buffer and listener, as in scout.cpp, but with the listener on this node's
   // own executor: the node is spun by hand below, so a dedicated listener thread
   // would put the node in a second executor.
+  executor = std::make_shared<rclcpp::executors::SingleThreadedExecutor>();
+  executor->add_node(node);
+
   tf_buffer = std::make_shared<tf2_ros::Buffer>(node->get_clock());
   tf2_ros::TransformListener tf_listener(*tf_buffer, node, false);
+
+  // Perception inputs (all serviced by spin_node() in the wait loops).
+  auto scan_sub = node->create_subscription<sensor_msgs::msg::LaserScan>(
+    SCAN_TOPIC, rclcpp::SensorDataQoS(),
+    [](sensor_msgs::msg::LaserScan::ConstSharedPtr msg) {
+      scans.push_back(msg);
+      while (scans.size() > 20) {  // 2 s at 10 Hz
+        scans.pop_front();
+      }
+    });
+  auto info_sub = node->create_subscription<sensor_msgs::msg::CameraInfo>(
+    CAMERA_INFO_TOPIC, rclcpp::SensorDataQoS(),
+    [](sensor_msgs::msg::CameraInfo::ConstSharedPtr msg) {camera_info = msg;});
+  auto detections_sub = node->create_subscription<vision_msgs::msg::Detection2DArray>(
+    DETECTIONS_TOPIC, 10,
+    [](vision_msgs::msg::Detection2DArray::ConstSharedPtr msg) {
+      if (!msg->detections.empty()) {
+        pending_detections.push_back({msg, std::chrono::steady_clock::now()});
+      }
+    });
 
   int exit_code = 0;
 
@@ -526,16 +902,22 @@ int main(int argc, char ** argv)
       navigator.WaitUntilNav2Active();
       RCLCPP_INFO(node->get_logger(), "Nav2 is active.");
 
-      if (rclcpp::ok()) {
+      if (running()) {
         run_search(navigator, node, home);
       }
     }
   }
-  // Navigator is destroyed here, while the context is still valid: its destructor
-  // calls CancelTask(), which spins the navigator node and is what cancels a goal
-  // still running when Ctrl+C ends the state machine.
+  // Navigator is destroyed here, while the context is still valid (rclcpp's
+  // signal handler is off). A goal interrupted by Ctrl+C was already cancelled
+  // in wait_for_task(); the destructor's own CancelTask() is a no-op then.
 
-  RCLCPP_INFO(node->get_logger(), "search finished, exiting.");
+  if (stop_signals > 0) {
+    // A requested stop is not a failure: exit 0 (unless an error was already
+    // recorded), so ros2 launch reports a clean finish rather than a crash.
+    RCLCPP_WARN(node->get_logger(), "search stopped by signal, exiting.");
+  } else {
+    RCLCPP_INFO(node->get_logger(), "search finished, exiting.");
+  }
   rclcpp::shutdown();
   return exit_code;
 }

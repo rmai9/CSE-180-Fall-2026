@@ -29,7 +29,12 @@ stages do not have to rediscover them.
 6. gives every goal a deadline, `30 s + 3 × distance / 0.25 m/s` clamped to 120–600 s, and
    cancels it with `CancelTask()` on expiry, reporting `deadline expired` separately from
    `aborted by Nav2`, `canceled` and an unknown result code;
-7. logs a summary line and exits.
+7. while it waits, places every person box from `discover` (`/detections`) in the map with
+   the **lidar** as distance source, merges sightings within 1 m, and counts a candidate as
+   a person after 2 sightings (D.9);
+8. logs a summary line, the people found with their map positions, and exits.
+
+`launch/search.launch.py` starts `discover` and `search` together.
 
 The waypoints are a two-entry table in the map frame (`WAYPOINTS` in `search.cpp`); the home
 pose is wherever the robot was when the node started. A failed waypoint is counted and the
@@ -52,7 +57,7 @@ the node started. All durations are wall-clock times taken from the run's log.
 | Build (compile + link) | `colcon build --packages-select search` in `/MRTP/CSE180` | **pass**, `Finished <<< search [26.0s]`, exit 0, no warnings |
 | Package entry point | `ros2 run search search --ros-args -p use_sim_time:=true` | **pass**, this is how runs 1–3 were started |
 | Bounded Nav2 gate (60 s) | covered by every run | **pass** only in the positive case: services were seen after 1.4–2.2 s. The timeout/error branch was not exercised. |
-| Ctrl+C during a goal | — | **not tested** in stage 3. Cancelling a goal that is still running on shutdown would come from the Navigator destructor. |
+| Ctrl+C during a goal | Ctrl+C to `ros2 launch search search.launch.py` mid-drive | **pass** after the signal-handler fix (`docs/discover_plan.md`, "Ctrl+C shutdown"): the goal is cancelled (`result: canceled`), the robot stops, both processes exit cleanly. Before the fix the goal kept running. |
 | Process exit code | — | **not captured**: runs were started detached, so the log ends with `search finished, exiting` but the process status was not collected. |
 
 What this establishes: map-frame goals are executed and reported, `Spin` works, the home pose
@@ -63,9 +68,7 @@ hand-picked viewpoints.
 
 ### What remains unimplemented
 
-RGB/depth subscriptions and depth buffering; back-projection and TF localisation of a
-detection; person detection, association and merging; `MarkerArray` output; the detector
-node; map-derived viewpoints (reachability, 71.6° field of view, overlapping views); a
+`MarkerArray` output; map-derived viewpoints (reachability, 71.6° field of view, overlapping views); a
 parameter- or file-driven waypoint list; observing while the robot is moving.
 
 ---
@@ -431,6 +434,155 @@ frames**, not validated settings.
   captured with the robot stationary after a teleport), and the detector running as a ROS
   node with a 10 Hz stream.
 
+### D.7 Measured detection range of the `discover` node (plan step 11)
+
+Live `discover` (YOLOv8n ONNX, `imgsz` 480, `conf_threshold` 0.5, 2 Hz). The robot was
+teleported with `gz service … set_pose` along a straight line toward each person, facing
+them. At each distance the next 10 `/detections` messages after a 1.5 s settle were scored.
+A frame counts as a hit when it has a person box centred within ±60 px of the image centre.
+Distances are from the robot base to the person, taken from Gazebo ground truth. Every pose
+was first checked on the Nav2 map for a 0.35 m clear circle. Script and per-frame data:
+`docs/experiments/range_sweep.py`, `range_sweep.csv`.
+
+| Person, view | Tested | 10/10 hits | Missed (0/10) | Score at far end | Box height at far end |
+|---|---|---|---|---|---|
+| Person 1 (1, −1), from north (front/back) | 1.5–8.5 m, 0.5 m steps | 2.5–6.5 m, and 7.5 m | 7.0 m, 8.0–8.5 m, ≤ 2.0 m | 0.53 at 6.5 m, 0.72 at 7.5 m | 52 px |
+| Person 1, from east (**sideways**) | 2.5–13.5 m, 1 m steps | 3.5–7.5 m | 8.5 m and beyond, 2.5 m | 0.63 at 7.5 m | 51 px |
+| Person 2 (−12, 15), from south | 1.5–7.5 m (props beyond) | all, 1.5–7.5 m | none | 0.79 at 7.5 m | 50 px |
+| Person 2, from north | 1.5–9.5 m (wall beyond) | all, 1.5–9.5 m | none | 0.78 at 9.5 m | 38 px |
+
+The hit rate was all-or-nothing at every pose (10/10 or 0/10), so the ">90 % over ~10 frames"
+range is simply the farthest distance with a continuous run of 10/10 hits:
+
+* **Person 1: 6.5 m from the front, 7.5 m sideways.** The 7.0 m miss from the north is
+  real: in that frame person 1 stands in front of a bright gap in the far wall and gets no
+  box, while at 7.5 m they score 0.71 against shelving. The 6.5 m score (0.53) is just
+  above threshold.
+* **Person 2: at least 9.5 m.** No miss was found; the limit was set by the map, not the
+  detector.
+* **Close range:** person 1 is missed at ≤ 2.0 m from the front and at 2.5 m sideways. The
+  camera sits low and the head leaves the top of the frame. Person 2 is still detected at
+  1.5 m.
+
+**For waypoint spacing:** plan viewpoints so that every place a person could stand is
+**3–6 m** from some viewpoint, in its field of view (HFOV 1.25 rad, D.4). 6 m keeps a margin
+below the weakest measured range (person 1, 6.5 m). 3 m stays clear of the close-range
+head-cropping misses.
+
+Differences from the plan as written: the plan said to drive by teleop and use the TF pose.
+Teleports with Gazebo ground truth were used instead, so the distances are exact and
+repeatable. It also said to add a Fuel person standing sideways. Person 1 viewed from the
+east is side-on (yaw 1.57) and covers that case without changing the world. Not tested:
+detection while driving, people other than these two meshes, and distances beyond 9.5 m.
+
+### D.8 Confidence threshold (plan step 12)
+
+**Chosen: `conf_threshold` = 0.5** (the node and launch default, unchanged).
+
+Method: one full tour (`ros2 launch search search.launch.py conf_threshold:=0.3`; 2/2
+waypoints, home within 0.03 m). `search` does not project detections yet, so a recorder
+(`docs/experiments/record_detections.py`) placed every box in the map:
+* depth: median of the inner 40 % × 40 % of the box, from the depth image with the same stamp;
+* camera intrinsics;
+* the `map <- camera` transform at that stamp.
+
+A box within 1 m of a known person counts as real. Per-box data:
+`docs/experiments/step12_detections.csv`. 597 `/detections` messages, 78 boxes, all 78
+projected.
+
+| Group | Boxes | Scores | Notes |
+|---|---|---|---|
+| Person 1, 3–6 m | 9 | min 0.64 | 3–4.5 m min 0.84 |
+| Person 1, 6–9.7 m | 15 | min 0.39; 4 below 0.5 | far end of the step-11 range |
+| Person 2, 1.3–8.3 m | 45 | min 0.53 (< 3 m, clipped), 0.79 at 3–6 m | median 0.88 |
+| **False positives: chairs/table** near map (−14.2, 5.15) and (−11.4, 6.1) | 7 | **0.30–0.43** | seen 8–10 m away while leaving waypoint 2; 6 consecutive frames at the same spot |
+| Boxes cut off by the left/right image edge, map 3.9 m and 10.3 m from person 2 | 2 | 0.57, 0.45 | implied object height 3.4 m and 5.0 m: depth came from the background beside a partly visible person (most likely person 2, but no frame was saved to confirm) |
+
+Median map error of the real boxes: person 1 0.39 m, person 2 0.24 m.
+
+Why 0.5:
+* It removes every chair/table false positive. The highest scored 0.43.
+* It keeps every real detection inside the planned 3–6 m viewing distance (step 11). The
+  lowest scored 0.64.
+* The chair false positives repeated across 6 consecutive frames at the same map spot. The
+  "at least 2 detections" merge rule would **not** have removed them at 0.3, so the
+  threshold has to do it.
+* What 0.5 costs: 4 of 15 person-1 boxes beyond 6 m. Those distances are outside the planned
+  viewing range anyway.
+
+Not solved by the threshold, so it must be handled in the step-13 projection: a box clipped
+by the left/right image edge can carry a background depth and land a phantom person several
+metres away (the 0.57 box above). Two checks separate them in this data:
+* **Implied height** = box height × depth / fy (fy = 221.8). Unclipped real people:
+  1.27–1.83 m. Chairs: 0.95–1.08 m. The two edge boxes: 3.4 m and 5.0 m.
+* **Edge rule:** ignore boxes that touch the left/right edge.
+
+Either rule would have rejected both edge boxes. Recommended for step 13: drop boxes within
+2 px of the left/right edge, and drop unclipped boxes whose implied height is outside
+1.2–2.2 m.
+
+Single tour, single run: scores of other objects in other lighting or viewpoints were not
+measured.
+
+### D.9 Person localisation with the lidar (plan step 13)
+
+**Method** (`project_detections()` in `src/search.cpp`):
+1. For each `/detections` message, take the `/scan` closest in time to the image
+   (≤ 0.06 s apart; scans are 10 Hz).
+2. Express the scan points in the camera frame at the image stamp. This uses TF's
+   time-travel lookup through `map`, which handles robot motion between scan and image.
+3. Keep the points whose pixel column (`fx·x/z + cx`) falls inside the box.
+4. Take the nearest cluster: the returns up to 0.30 m behind the nearest one.
+5. Place the cluster's centroid in the map.
+
+`rplidar_link` is mounted turned +90° relative to `base_link` (beam 0 points left), so the
+code always goes through TF and never uses a fixed beam index.
+
+Rejected boxes:
+* no lidar return inside the box, or nearest return > 10 m;
+* implied height (box height × range / fy) > 2.2 m, or < 1.2 m when the box is not cut off at
+  the top or bottom (D.8).
+
+Placed sightings merge into a candidate within 1 m. A candidate becomes a person at 2
+sightings.
+
+**Why lidar, not depth (live test):** I teleported the robot to 11 poses and compared each
+estimate with Gazebo truth (`docs/experiments/lidar_vs_depth.py`, `lidar_vs_depth.csv`).
+
+| Case | Lidar map error | Depth map error |
+|---|---|---|
+| Whole person in view, 3.5–9 m, front and side (8 poses) | 0.04–0.17 m | 0.06–0.19 m |
+| Person at the image edge, 2.0 and 1.5 m | 0.06–0.07 m | 0.10–0.14 m |
+| **Person cut off by the image edge, 1.5 m** | **0.06 m** | **10.0 m** (depth from the wall behind) |
+
+The lidar is 0.19 m above the floor (shins) with 1° between beams. Beyond ~4 m it often
+returns only 1 point on a leg, which was still enough in every test.
+
+**Tour result** (default settings, `conf_threshold` 0.5):
+
+| | Map position | Error vs truth | Sightings | Best score |
+|---|---|---|---|---|
+| Person 1, truth (1, −1) | (0.89, −0.99) | **0.11 m** | 21 | 0.89 |
+| Person 2, truth (−12, 15) | (−11.79, 15.18) | 0.28 m | 43 | 0.93 |
+
+Other numbers from the tour:
+* Boxes: 70 received, 64 placed. Dropped: 3 with no lidar return, 3 with implausible height,
+  0 with no matching scan, 0 with no transform.
+* No false people, and no single sightings left over.
+* 2/2 waypoints, home within 0.03 m.
+
+**Spinning bug found and fixed on the way.** The first tour placed 0 of 71 boxes: every one
+failed its transform lookup. `rclcpp::spin_some()` takes at most one message per subscription
+per call. `/tf` carries hundreds of messages a second, and the node was serviced about 10
+times a second, so the TF buffer held only a sample of them and AMCL's `map → odom` was
+rarely in it. The same cause produced the stale "robot is 16.38 m / 24.12 m from the pose"
+log lines in plan steps 10 and 12. The node now runs in one persistent executor and is
+serviced with `spin_all()` (bounded to 50 ms), which drains the queues.
+
+Not tested: people other than these two, a person standing behind a low obstacle (the lidar
+would return the obstacle; the height check is the only guard), and two people within 1 m of
+each other (they would merge).
+
 ---
 
 ## E. Reliability and limitations
@@ -559,8 +711,8 @@ committed; the tables in section A quote them. Nothing in this stage is a git co
 
 1. **Stage 3 — done** (this stage): the navigation-only state machine, two map-frame
    viewpoints, `Spin`, saved home pose, wall-clock deadlines with `CancelTask()`. Open items
-   left for later: the bounded gate's timeout branch and Ctrl+C during a running goal were not
-   exercised.
+   left for later: the bounded gate's timeout branch was not exercised. (Ctrl+C during a
+   running goal was fixed and tested later; see `docs/discover_plan.md`.)
 2. **Stage 4 — detector ROS package** (`ament_python`) publishing `Detection2DArray` from
    the latest frame at ~2 Hz, header copied from the source image, empty array when nothing
    is found. Requires the `detector` package, which does not exist yet.
