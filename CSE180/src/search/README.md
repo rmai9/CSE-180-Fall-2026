@@ -39,12 +39,12 @@ search continues with the next one; a failed return home is reported as such.
 
 ### What has been tested (simulation running)
 
-Six runs in the `tb4_warehouse` simulation, plus one repeat. Each started with the robot
-teleported to the launch pose (2.12, −21.30, yaw 1.57) and AMCL re-seeded, checked against
-Gazebo and TF before the node started. Runs 1–3 validated the search itself; runs 4–6 closed
-the two verification gaps those left open (Ctrl+C during a goal, and the process exit codes);
-run 7 repeats the interrupt test after the exit code became 128 + the signal number. All
-durations are wall-clock times taken from the run's log.
+Nine runs. Eight ran in the `tb4_warehouse` simulation, each starting with the robot teleported
+to the launch pose (2.12, −21.30, yaw 1.57) and AMCL re-seeded, checked against Gazebo and TF
+before the node started; run 8 deliberately ran with no simulation at all. Runs 1–3 validated
+the search itself, runs 4–7 closed the Ctrl+C and exit-code gaps, run 8 exercises the
+readiness gate's failure branch, and run 9 repeats the cycle with instrumentation to explain
+run 6's 0.83 m residual. All durations are wall-clock times taken from the run's log.
 
 | Run | What it tested | Result |
 |---|---|---|
@@ -53,15 +53,17 @@ durations are wall-clock times taken from the run's log.
 | 3 — both fixes | the full cycle | **pass**: waypoint 1 in 57.4 s (0.10 m from the requested pose), spin 1.9 s, waypoint 2 in 140.7 s (0.05 m), spin 1.7 s, home in 184.2 s (0.13 m), total 386 s; summary `2/2 waypoints reached, 0 failed, 2 spin(s) done, home reached`, then `search finished, exiting`. |
 | 4 — Ctrl+C during a goal, before the fix | interrupt handling | **fails as a validation, bug found**: SIGINT to the `ros2 run` process group 324 s in, during the return-home leg, produced `[rclcpp]: signal_handler(SIGINT/SIGTERM)`, then `terminate called after throwing an instance of 'rclcpp::exceptions::RCLError' … failed to create guard condition: the given context is not valid` and `[ros2run]: Aborted` (status 134). Nav2 logged no cancel for this run, and `controller_server` was still working on the goal (`Resulting plan has 0 poses in it`) 10 s after the process died. See section E. |
 | 5 — Ctrl+C during a goal, after the fix | interrupt handling | **pass**: SIGINT to the process group 16.5 s into the waypoint-1 leg, with the robot at (2.09, −14.09); the node logged `Interrupted; cancelling the running goal before exiting.`, Nav2 logged `Client requested to cancel the goal` → `Goal canceled` → `Cancellation was successful. Stopping the robot.` within 90 ms, the robot's pose was then identical over 4 s, the summary read `0/2 waypoints reached, 0 failed, 0 spin(s) done, home not attempted`, and the node logged `search finished, exiting with code 130`; the process status was 130. Re-run as run 7 against the final code: same messages and status, and the robot's pose was identical 3 s and 7 s after the signal (it coasted 0.45 m between the pre-signal sample and the 3 s sample, which is the deceleration while the cancel propagated). |
-| 6 — full cycle, exit code captured | the pass path and its exit status | **pass**: waypoint 1 in 56.2 s (0.83 m from the requested pose — the largest residual recorded and above the 0.25 m `xy_goal_tolerance` the goal checker uses; not investigated), spin 1.8 s, waypoint 2 in 145.6 s (0.05 m), spin 1.7 s, home in 188.0 s (0.11 m), 393 s from the first goal to exit; summary `2/2 waypoints reached, 0 failed, 2 spin(s) done, home reached`, then `search finished, exiting with code 0`, and `echo $?` recorded 0. |
+| 6 — full cycle, exit code captured | the pass path and its exit status | **pass**: waypoint 1 in 56.2 s (0.83 m from the requested pose — the largest residual recorded and above the 0.25 m `xy_goal_tolerance` the goal checker uses; explained in section E), spin 1.8 s, waypoint 2 in 145.6 s (0.05 m), spin 1.7 s, home in 188.0 s (0.11 m), 393 s from the first goal to exit; summary `2/2 waypoints reached, 0 failed, 2 spin(s) done, home reached`, then `search finished, exiting with code 0`, and `echo $?` recorded 0. |
+| 8 — readiness gate timeout | the gate's failure branch and its exit status | **pass**: with no simulation running, so neither lifecycle service exists, the node logged `Nav2 did not appear within 60 s (/amcl/get_state missing, /bt_navigator/get_state missing). Is the simulation with Nav2 running?`, then `Nav2 is not usable; exiting.` and `search finished, exiting with code 1`; `$?` was 1 and the process took 61 s from start to exit. |
+| 9 — instrumented repeat | run 6's 0.83 m residual, plus a second full cycle | **pass**: waypoint 1 in 63.1 s (0.05 m; an independent TF listener read 0.063 m at that instant), spin 1.8 s, waypoint 2 in 159.0 s (0.05 m; listener 0.010 m), spin 2.4 s, home in 211.1 s (0.11 m), 438 s from the first goal to exit, `exiting with code 0`, `$?` = 0. The legs are slower than run 6's because a 20 Hz TF probe and a Gazebo query loop were running alongside. The 0.83 m did not reproduce; section E has the measurements. |
 
 | Check | Command | Result |
 |---|---|---|
 | Build (compile + link) | `colcon build --packages-select search` in `/MRTP/CSE180` | **pass**, `Finished <<< search [26.0s]`, exit 0, no warnings; rebuilt at 18.6 s after the interrupt fix, same result |
-| Package entry point | `ros2 run search search --ros-args -p use_sim_time:=true` | **pass**, this is how runs 1–6 were started |
-| Bounded Nav2 gate (60 s) | covered by every run | **pass** only in the positive case: services were seen after 1.4–2.2 s. The timeout/error branch was not exercised. |
+| Package entry point | `ros2 run search search --ros-args -p use_sim_time:=true` | **pass**, this is how runs 1–6 and 9 were started |
+| Bounded Nav2 gate (60 s) | every simulation run, plus run 8 with no simulation started | **pass, both branches**: services are usually visible after 0.2–1.4 s; with nothing running, the error line appears at 60 s, both services are reported `missing`, and the process exits 1 after 61 s (run 8). |
 | Ctrl+C during a goal | `kill -INT` to the `ros2 run` process group during waypoint 1 (run 5) | **pass after a fix**: the goal is cancelled, `bt_navigator`/`controller_server` confirm it, the robot stops, and the node exits 130. Before the fix (run 4) the process aborted with `RCLError` and the goal was never cancelled — sections A and E. |
-| Process exit code | `echo $?` after each run (runs 5 and 6) | **pass**: 130 on the interrupted run (SIGINT), 0 on the completed one, and the node's own `exiting with code N` line agrees with both. The `1` from a failed startup gate and the SIGTERM value were not exercised. |
+| Process exit code | `echo $?` after each run (runs 5, 6, 8 and 9) | **pass**: 0 on the completed runs (6 and 9), 130 on the interrupted one (SIGINT, run 5), 1 on the failed startup gate (run 8), each matching the node's own `exiting with code N` line. The SIGTERM value (143) was not exercised. |
 
 What this establishes: map-frame goals are executed and reported, `Spin` works, the home pose
 is saved and returned to, a deadline that expires cancels the goal and is reported distinctly,
@@ -525,14 +527,61 @@ a driving robot; and re-measuring any of this on the final integrated system.
   those spin on their own (the bounded gate before it limits how long that window can last). A
   second Ctrl+C restores the default action and kills the process; that escape hatch was not
   exercised.
-* **Exit codes are deliberate, but not every path was measured.** 0 for a completed search
-  (run 6), `128 + signal` for an interrupt (130, measured with SIGINT in run 5; the SIGTERM
-  value of 143 follows from the same line but was not exercised), and 1 for a failed startup
-  gate (not exercised). `ros2 run`'s wrapper passes the status through, so a script can tell
+* **Exit codes are deliberate, and all three kinds were measured.** 0 for a completed search
+  (runs 6 and 9), `128 + signal` for an interrupt (130, measured with SIGINT in run 5; the
+  SIGTERM value of 143 follows from the same line but was not exercised), and 1 for a failed
+  startup gate (run 8). `ros2 run`'s wrapper passes the status through, so a script can tell
   them apart.
 * **`gz model -m turtlebot4 -p` is not a dependable oracle here**: it returned nothing
   intermittently while the simulation was loading the CPU, so ground-truth checks also used
   `tf2_echo` and `/amcl_pose`.
+
+#### Why run 6 printed 0.83 m at waypoint 1
+
+0.83 m is above the 0.25 m `xy_goal_tolerance` the goal checker uses, so it needed an
+explanation. It is **not goal handling and not a localisation jump at that instant**: it is
+the age of the pose `search` reads.
+
+* **The goal checker and the print are 32 ms apart.** Run 6's simulation log has
+  `controller_server: Reached the goal!` at 1796237377.162 and `bt_navigator: Goal succeeded`
+  at 1796237377.192; `search` printed 0.83 m at 1796237377.194. At the 0.2–0.3 m/s the robot
+  still does as a leg ends (0.303 m/s measured over the last 9 s of run 9's waypoint-1 leg),
+  32 ms is under 0.01 m of travel, so the two numbers are not describing the same pose, and the
+  robot did not drive away after the result.
+* **The robot does reach the waypoint.** Run 9 repeated the cycle with an independent TF
+  listener sampling at 20 Hz: waypoint 1 ended 0.05 m off (the listener read 0.063 m at that
+  instant) and waypoint 2 ended 0.05 m off (listener 0.010 m). 0.83 m did not reproduce.
+* **A fresh listener never saw the pose jump.** Over run 9's 438 s the largest change in
+  `map <- base_link` between two samples 50 ms apart was 0.086 m, so AMCL was not applying
+  0.8 m corrections during the run.
+* **`search`'s own read is 2–3 s old.** At the end of each `Spin` the yaw it logged matched the
+  independent listener's series 3.0 s earlier at waypoint 1 (it printed −2.39 rad where the
+  listener read −0.27) and 2.5 s earlier at waypoint 2 (1.08 rad against 2.72). A wrong goal
+  would not produce that; a stale pose read does.
+* **The age comes from the read pattern, reproduced outside `search`.**
+  `docs/experiments/tf_pose_lag.py` runs two listeners side by side, one spun continuously and
+  one using `sleep(0.1); spin_once(0)` — the pattern `wait_for_task()` uses between
+  `IsTaskComplete()` calls. During a CLI `Spin`, the second read transforms 1.46 s of sim time
+  (~2.2 s of wall clock) older than the first, in catches-up bursts. 2.5–3.0 s at 0.2–0.3 m/s
+  is 0.5–0.9 m, which brackets the observed 0.83 m.
+
+What that means for the numbers in section A: a printed residual is the distance to a pose up
+to ~3 s old, so it reads high while the robot is still translating and is near the truth once
+it has stopped — which is why runs 3 and 9 print 0.05–0.13 m and run 6 printed 0.83 m. The
+yaw printed after a `Spin` is affected the same way. The distance used for a deadline is read
+when a goal is sent, with the robot nearly still, so the deadline is barely affected.
+
+Localisation is not innocent elsewhere, and this is the separate half of the question: at the
+end of run 9, standing still, the map pose was (2.10, −21.34) while Gazebo had the robot at
+(2.04, −22.05) — a 0.71 m map-frame position error, with yaw agreeing to 0.015 rad. That is
+ordinary AMCL drift in this map, correctly reported by every consumer, and it is not what run
+6's number measures.
+
+Not measured: run 6 kept no pose history, so the mechanism explains the size of that number
+rather than reconstructing the instant, and why `spin_some()` in this loop trails instead of
+draining the queue was not isolated. A fix is deliberately not in this stage; the candidates
+are a dedicated TF thread (what the lab programs do), spinning the node for a bounded interval
+before reading, or reading at the task's end stamp with a tolerance.
 
 ---
 
@@ -583,6 +632,28 @@ the Python wrapper, not the node — `ros2 run` starts the executable as its chi
 signal had no effect and the node went on to finish the whole search. Signal the process group,
 as Ctrl+C in a terminal does.
 
+### Readiness gate timeout (run 8)
+
+```bash
+# with no simulation running, so neither lifecycle service exists
+cd CSE180 && source /opt/ros/jazzy/setup.bash && source install/setup.bash
+START=$(date +%s)
+ros2 run search search > /tmp/run8_gate.log 2>&1
+CODE=$?
+echo "EXIT=$CODE ELAPSED=$(( $(date +%s) - START ))s"     # EXIT=1 ELAPSED=61s
+cat /tmp/run8_gate.log
+```
+
+### Pose age behind the printed residual (run 9)
+
+```bash
+# one listener spun continuously, one using the node's sleep(0.1) + spin_once(0) pattern,
+# beside a signal that moves quickly; compare the stamp columns at the same wall time
+python3 docs/experiments/tf_pose_lag.py --mode continuous --output /tmp/lag_cont.csv &
+python3 docs/experiments/tf_pose_lag.py --mode spin-some  --output /tmp/lag_some.csv &
+ros2 action send_goal /spin nav2_msgs/action/Spin "{target_yaw: 1.57}"
+```
+
 Waypoint check against the static map
 (`/opt/ros/jazzy/share/nav2_bringup/maps/warehouse.pgm`, 0.03 m/cell, origin (−15.1, −25)):
 W1 (1.00, 2.50) free with no occupied or unknown cell within 3 m, W2 (−12.83, 11.09) free with
@@ -591,8 +662,9 @@ as expected: person 1 at (1, −1) is an occupied cell of the map itself, person
 is free with an occupied cell 0.12 m away.
 
 **Evidence that is gone.** The run logs and the simulation log live in the container's `/tmp`
-(`stage3_sim.log`, `stage3_run*.log`, `run4.log`, `run5.log`, `run6.log`) and are not committed;
-the tables in section A quote them (`run7.log` for the repeat in the run 5 row).
+(`stage3_sim.log`, `stage3_run*.log`, `run4.log`–`run6.log`, `run8_gate.log`, `run9.log`,
+`sim2.log`, `probe.csv`, `probe2.csv`) and are not committed; the tables in section A quote
+them (`run7.log` for the repeat in the run 5 row).
 
 * Experiment scripts are preserved verbatim in
   [`docs/experiments/`](docs/experiments/README.md), with their assumptions and their
@@ -614,8 +686,9 @@ the tables in section A quote them (`run7.log` for the repeat in the run 5 row).
 
 1. **Stage 3 — done** (this stage): the navigation-only state machine, two map-frame
    viewpoints, `Spin`, saved home pose, wall-clock deadlines with `CancelTask()`, and
-   SIGINT/SIGTERM handling that cancels the running goal before exiting. One open item is left
-   for later: the bounded gate's timeout branch (and the `1` it returns) was not exercised.
+   SIGINT/SIGTERM handling that cancels the running goal before exiting. The readiness gate's
+   timeout branch is measured as well (run 8), and section E records how old the pose behind a
+   printed residual is.
 2. **Stage 4 — detector ROS package** (`ament_python`) publishing `Detection2DArray` from
    the latest frame at ~2 Hz, header copied from the source image, empty array when nothing
    is found. Requires the `detector` package, which does not exist yet.
