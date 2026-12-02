@@ -29,7 +29,9 @@ stages do not have to rediscover them.
 6. gives every goal a deadline, `30 s + 3 × distance / 0.25 m/s` clamped to 120–600 s, and
    cancels it with `CancelTask()` on expiry, reporting `deadline expired` separately from
    `aborted by Nav2`, `canceled` and an unknown result code;
-7. logs a summary line and exits.
+7. cancels a goal that is still running if the process is interrupted, then logs a summary line
+   and exits with 0 (search completed), 128 + the signal number (130 for Ctrl+C, 143 for
+   SIGTERM) or 1 (startup failure).
 
 The waypoints are a two-entry table in the map frame (`WAYPOINTS` in `search.cpp`); the home
 pose is wherever the robot was when the node started. A failed waypoint is counted and the
@@ -37,29 +39,36 @@ search continues with the next one; a failed return home is reported as such.
 
 ### What has been tested (simulation running)
 
-Three runs in the `tb4_warehouse` simulation. Each started with the robot teleported to the
-launch pose (2.12, −21.30, yaw 1.57) and AMCL re-seeded, checked against Gazebo and TF before
-the node started. All durations are wall-clock times taken from the run's log.
+Six runs in the `tb4_warehouse` simulation, plus one repeat. Each started with the robot
+teleported to the launch pose (2.12, −21.30, yaw 1.57) and AMCL re-seeded, checked against
+Gazebo and TF before the node started. Runs 1–3 validated the search itself; runs 4–6 closed
+the two verification gaps those left open (Ctrl+C during a goal, and the process exit codes);
+run 7 repeats the interrupt test after the exit code became 128 + the signal number. All
+durations are wall-clock times taken from the run's log.
 
 | Run | What it tested | Result |
 |---|---|---|
 | 1 — first attempt | startup, goal handling, deadline plumbing | **fails as a validation, bug found**: home pose saved as (0, 0, 0); all three goals reported `aborted by Nav2` after 0.9 s / 18.1 s / 0.6 s, with `controller_server: Resulting plan has 0 poses in it`; the robot drove ~6 m from spawn. See section E for the cause and the fix. |
 | 2 — initial pose set | the full cycle, with the old deadline formula | **partial**: waypoint 1 reached in 53 s (0.04 m from it), spin done; waypoint 2 cancelled by its 138 s deadline after a ~48 m detour, 3.7 m short of the goal; home cancelled by its 189 s deadline, 16 m short; summary `1/2 waypoints reached, 1 failed`. This run is the evidence for the cancel path (section C). It also exposed that the pose was not refreshed after a failed goal: the home distance was printed as 23.9 m when the straight line was 35.6 m. |
 | 3 — both fixes | the full cycle | **pass**: waypoint 1 in 57.4 s (0.10 m from the requested pose), spin 1.9 s, waypoint 2 in 140.7 s (0.05 m), spin 1.7 s, home in 184.2 s (0.13 m), total 386 s; summary `2/2 waypoints reached, 0 failed, 2 spin(s) done, home reached`, then `search finished, exiting`. |
+| 4 — Ctrl+C during a goal, before the fix | interrupt handling | **fails as a validation, bug found**: SIGINT to the `ros2 run` process group 324 s in, during the return-home leg, produced `[rclcpp]: signal_handler(SIGINT/SIGTERM)`, then `terminate called after throwing an instance of 'rclcpp::exceptions::RCLError' … failed to create guard condition: the given context is not valid` and `[ros2run]: Aborted` (status 134). Nav2 logged no cancel for this run, and `controller_server` was still working on the goal (`Resulting plan has 0 poses in it`) 10 s after the process died. See section E. |
+| 5 — Ctrl+C during a goal, after the fix | interrupt handling | **pass**: SIGINT to the process group 16.5 s into the waypoint-1 leg, with the robot at (2.09, −14.09); the node logged `Interrupted; cancelling the running goal before exiting.`, Nav2 logged `Client requested to cancel the goal` → `Goal canceled` → `Cancellation was successful. Stopping the robot.` within 90 ms, the robot's pose was then identical over 4 s, the summary read `0/2 waypoints reached, 0 failed, 0 spin(s) done, home not attempted`, and the node logged `search finished, exiting with code 130`; the process status was 130. Re-run as run 7 against the final code: same messages and status, and the robot's pose was identical 3 s and 7 s after the signal (it coasted 0.45 m between the pre-signal sample and the 3 s sample, which is the deceleration while the cancel propagated). |
+| 6 — full cycle, exit code captured | the pass path and its exit status | **pass**: waypoint 1 in 56.2 s (0.83 m from the requested pose — the largest residual recorded and above the 0.25 m `xy_goal_tolerance` the goal checker uses; not investigated), spin 1.8 s, waypoint 2 in 145.6 s (0.05 m), spin 1.7 s, home in 188.0 s (0.11 m), 393 s from the first goal to exit; summary `2/2 waypoints reached, 0 failed, 2 spin(s) done, home reached`, then `search finished, exiting with code 0`, and `echo $?` recorded 0. |
 
 | Check | Command | Result |
 |---|---|---|
-| Build (compile + link) | `colcon build --packages-select search` in `/MRTP/CSE180` | **pass**, `Finished <<< search [26.0s]`, exit 0, no warnings |
-| Package entry point | `ros2 run search search --ros-args -p use_sim_time:=true` | **pass**, this is how runs 1–3 were started |
+| Build (compile + link) | `colcon build --packages-select search` in `/MRTP/CSE180` | **pass**, `Finished <<< search [26.0s]`, exit 0, no warnings; rebuilt at 18.6 s after the interrupt fix, same result |
+| Package entry point | `ros2 run search search --ros-args -p use_sim_time:=true` | **pass**, this is how runs 1–6 were started |
 | Bounded Nav2 gate (60 s) | covered by every run | **pass** only in the positive case: services were seen after 1.4–2.2 s. The timeout/error branch was not exercised. |
-| Ctrl+C during a goal | — | **not tested** in stage 3. Cancelling a goal that is still running on shutdown would come from the Navigator destructor. |
-| Process exit code | — | **not captured**: runs were started detached, so the log ends with `search finished, exiting` but the process status was not collected. |
+| Ctrl+C during a goal | `kill -INT` to the `ros2 run` process group during waypoint 1 (run 5) | **pass after a fix**: the goal is cancelled, `bt_navigator`/`controller_server` confirm it, the robot stops, and the node exits 130. Before the fix (run 4) the process aborted with `RCLError` and the goal was never cancelled — sections A and E. |
+| Process exit code | `echo $?` after each run (runs 5 and 6) | **pass**: 130 on the interrupted run (SIGINT), 0 on the completed one, and the node's own `exiting with code N` line agrees with both. The `1` from a failed startup gate and the SIGTERM value were not exercised. |
 
 What this establishes: map-frame goals are executed and reported, `Spin` works, the home pose
-is saved and returned to, and a deadline that expires cancels the goal and is reported
-distinctly. What it does not establish: anything about perception, person reporting, or
-repeated/reliable behaviour — each run happened once, in one fixed scene, with two
-hand-picked viewpoints.
+is saved and returned to, a deadline that expires cancels the goal and is reported distinctly,
+and an interrupt cancels the running goal, stops the robot and exits with a deliberate status.
+What it does not establish: anything about perception, person reporting, or repeated/reliable
+behaviour — each run happened once, in one fixed scene, with two hand-picked viewpoints, and
+the interrupt was tested once, at one point of one leg.
 
 ### What remains unimplemented
 
@@ -235,6 +244,12 @@ servers include `/navigate_to_pose`, `/navigate_through_poses`, `/spin`, `/backu
   Harmless here, because it repeated the pose AMCL already had.
 * **A successful goal is logged at ERROR severity** by `print_result_diagnostic()` when debug
   is on, so `search` constructs `Navigator(false, false)` and reports results itself.
+* **`CancelTask()` cannot run after the context has been shut down.** rclcpp's default SIGINT
+  handler shuts the context down inside the handler, and `CancelTask()` then fails while
+  creating its guard condition (`RCLError: … the given context is not valid`). Because the
+  `Navigator` destructor calls it, the process terminates (`[ros2run]: Aborted`, status 134)
+  with the goal still running on Nav2. Measured in run 4, so `search` handles SIGINT/SIGTERM
+  itself (run 5) and cancels while the context is still valid.
 * **`CancelTask()` works as documented.** Run 2's two deadline cancels produced
   `[bt_navigator]: Client requested to cancel the goal. Cancelling.` → `Goal canceled` →
   `[controller_server]: Cancellation was successful. Stopping the robot.`, and `search`
@@ -498,6 +513,23 @@ a driving robot; and re-measuring any of this on the final integrated system.
 * **The waypoints are hand-picked**, two of them, checked free in the static map (no occupied
   or unknown cell within 3 m of W1, 2.10 m of W2, 2.88 m of home). That check used the map
   file, not the live costmap, and the viewpoints are not derived from coverage requirements.
+* **Correction to the earlier claim about Ctrl+C.** The previous version of this section said a
+  goal still running when Ctrl+C ends the state machine is cancelled by the `Navigator`
+  destructor. Run 4 shows it is not: rclcpp's signal handler shuts the context down first, the
+  destructor's `CancelTask()` throws `RCLError`, `terminate` aborts the process (status 134) and
+  Nav2 is never asked to cancel, so `bt_navigator` keeps driving the robot. `search` now records
+  the signal itself, cancels the running goal while the context is still valid, and only then
+  shuts down (run 5).
+* **The signal handler records the request; it does not interrupt library waits.** A first
+  Ctrl+C inside `WaitUntilNav2Active()` cannot break out of the library's own loops, because
+  those spin on their own (the bounded gate before it limits how long that window can last). A
+  second Ctrl+C restores the default action and kills the process; that escape hatch was not
+  exercised.
+* **Exit codes are deliberate, but not every path was measured.** 0 for a completed search
+  (run 6), `128 + signal` for an interrupt (130, measured with SIGINT in run 5; the SIGTERM
+  value of 143 follows from the same line but was not exercised), and 1 for a failed startup
+  gate (not exercised). `ros2 run`'s wrapper passes the status through, so a script can tell
+  them apart.
 * **`gz model -m turtlebot4 -p` is not a dependable oracle here**: it returned nothing
   intermittently while the simulation was loading the CPU, so ground-truth checks also used
   `tf2_echo` and `/amcl_pose`.
@@ -529,6 +561,28 @@ ros2 topic pub --once /initialpose geometry_msgs/msg/PoseWithCovarianceStamped \
 ros2 run search search --ros-args -p use_sim_time:=true > /tmp/stage3_run.log 2>&1 &
 ```
 
+### Interrupt and exit status (runs 4–6)
+
+```bash
+# in the container, from /MRTP, with the simulation and Nav2 already up
+cd CSE180 && source /opt/ros/jazzy/setup.bash && source install/setup.bash
+
+# full run, status recorded: expect 0
+setsid bash -c 'ros2 run search search --ros-args -p use_sim_time:=true > /tmp/run6.log 2>&1; \
+  echo $? > /tmp/run6.exit'
+
+# interrupt during a goal: wait for the first "Waypoint 1/2" line, then send the signal a
+# terminal sends on Ctrl+C, to the whole process group: expect 130 and a stopped robot
+PGID=$(ps -o pgid= -p "$(pgrep -f 'ros2 run search search')" | tr -d ' ')
+kill -INT -"$PGID"
+gz model -m turtlebot4 -p     # pose unchanged over the next several seconds
+```
+
+The first attempt at the interrupt test signalled only the PID of `ros2 run`. That process is
+the Python wrapper, not the node — `ros2 run` starts the executable as its child — so the
+signal had no effect and the node went on to finish the whole search. Signal the process group,
+as Ctrl+C in a terminal does.
+
 Waypoint check against the static map
 (`/opt/ros/jazzy/share/nav2_bringup/maps/warehouse.pgm`, 0.03 m/cell, origin (−15.1, −25)):
 W1 (1.00, 2.50) free with no occupied or unknown cell within 3 m, W2 (−12.83, 11.09) free with
@@ -536,9 +590,9 @@ W1 (1.00, 2.50) free with no occupied or unknown cell within 3 m, W2 (−12.83, 
 as expected: person 1 at (1, −1) is an occupied cell of the map itself, person 2 at (−12, 15)
 is free with an occupied cell 0.12 m away.
 
-**Evidence that is gone.** The run logs and the simulation log lived in the container's `/tmp`
-(`stage3_sim.log`, `stage3_run.log`, `stage3_run2.log`, `stage3_run3.log`) and are not
-committed; the tables in section A quote them. Nothing in this stage is a git commit.
+**Evidence that is gone.** The run logs and the simulation log live in the container's `/tmp`
+(`stage3_sim.log`, `stage3_run*.log`, `run4.log`, `run5.log`, `run6.log`) and are not committed;
+the tables in section A quote them (`run7.log` for the repeat in the run 5 row).
 
 * Experiment scripts are preserved verbatim in
   [`docs/experiments/`](docs/experiments/README.md), with their assumptions and their
@@ -551,16 +605,17 @@ committed; the tables in section A quote them. Nothing in this stage is a git co
 * The two `s`-model detections and their timing came from an inline heredoc typed into
   `docker exec` and were never saved as a file, so that part is **not** reproducible from
   this repository — only its settings and outputs are recorded.
-* Nothing in this stage is a git commit: the stage deliberately stops before committing.
+* The stage-3 code is commit `88ade53`. The interrupt and exit-status follow-up is the next
+  commit, whose hash cannot be written into this file.
 
 ---
 
 ## G. Next steps
 
 1. **Stage 3 — done** (this stage): the navigation-only state machine, two map-frame
-   viewpoints, `Spin`, saved home pose, wall-clock deadlines with `CancelTask()`. Open items
-   left for later: the bounded gate's timeout branch and Ctrl+C during a running goal were not
-   exercised.
+   viewpoints, `Spin`, saved home pose, wall-clock deadlines with `CancelTask()`, and
+   SIGINT/SIGTERM handling that cancels the running goal before exiting. One open item is left
+   for later: the bounded gate's timeout branch (and the `1` it returns) was not exercised.
 2. **Stage 4 — detector ROS package** (`ament_python`) publishing `Detection2DArray` from
    the latest frame at ~2 Hz, header copied from the source image, empty array when nothing
    is found. Requires the `detector` package, which does not exist yet.
@@ -620,7 +675,8 @@ map-frame waypoint plan, none of which exists in the labs.
 
 Written in this stage: the search state machine with its send/wait states, the deadline and
 cancel handling (`wait_for_task`), the bounded Nav2 readiness gate, the map-frame waypoint
-table, pose refresh from TF, and the summary accounting. None of it comes from the labs.
+table, pose refresh from TF, the SIGINT/SIGTERM handling (`on_interrupt`, `stop_requested`) and
+the summary accounting. None of it comes from the labs.
 
 Still to write, each only in the stage that needs it: depth ring buffer keyed by stamp
 (exact-match then tolerance), back-projection, person observation estimation and merging
@@ -634,8 +690,9 @@ publication, `vision_msgs` plumbing, and the detector node.
 `src/search.cpp` still holds no scaffolding for work that does not exist. The placement is:
 
 * **State machine** — `run_search()`, already in place; `main()` keeps ownership of the
-  `Navigator` so its blocking calls never collide with a spinning executor, and destroys it
-  before `rclcpp::shutdown()` so the destructor's `CancelTask()` can still spin.
+  `Navigator` so its blocking calls never collide with a spinning executor, handles
+  SIGINT/SIGTERM itself, and destroys the `Navigator` before `rclcpp::shutdown()`, so the
+  destructor's `CancelTask()` still runs on a valid context.
 * **The observation step** — a new `START_LOOK`/`WAIT_LOOK` pair replaces the current
   `SEND_SPIN`/`WAIT_SPIN` when perception arrives; the spin stays part of it.
 * **RGB / depth / `CameraInfo` subscriptions** — on the `search` node (or the detector's

@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <csignal>
 #include <cstddef>
 #include <memory>
 #include <string>
@@ -165,6 +166,39 @@ void update_robot_pose(const rclcpp::Node::SharedPtr & node)
 }
 
 // ---------------------------------------------------------------------------
+// Interrupt handling.
+//
+// Ctrl+C must not leave a goal running on Nav2. rclcpp's default signal handler
+// shuts the context down inside the handler, and then the running goal can no
+// longer be cancelled: Navigator's destructor calls CancelTask(), which builds a
+// guard condition on the shut-down context, throws rclcpp::exceptions::RCLError
+// and terminates the process (SIGABRT), while bt_navigator keeps driving the
+// robot with no client left. Recording the request instead keeps the context
+// valid until the state machine has cancelled its own goal, and makes the exit
+// code a deliberate value.
+// ---------------------------------------------------------------------------
+// The signal number, not just a flag: the exit code is 128 + this value.
+volatile std::sig_atomic_t interrupt_signal = 0;
+
+// First signal: ask the loops below to stop. Second signal: restore the default
+// action and re-raise, so a stuck library wait is always escapable.
+void on_interrupt(int signum)
+{
+  if (interrupt_signal != 0) {
+    std::signal(signum, SIG_DFL);
+    std::raise(signum);
+    return;
+  }
+
+  interrupt_signal = signum;
+}
+
+bool stop_requested()
+{
+  return interrupt_signal != 0 || !rclcpp::ok();
+}
+
+// ---------------------------------------------------------------------------
 // Task bookkeeping.
 //
 // The Navigator has no goal timeout of its own, so wait_for_task() polls
@@ -195,7 +229,7 @@ Outcome wait_for_task(
   const auto deadline = std::chrono::steady_clock::now() +
     std::chrono::milliseconds(static_cast<long>(timeout_s * 1000.0));
 
-  while (rclcpp::ok()) {
+  while (!stop_requested()) {
     if (navigator.IsTaskComplete()) {
       switch (navigator.GetResult()) {
         case rclcpp_action::ResultCode::SUCCEEDED: return Outcome::SUCCEEDED;
@@ -233,7 +267,7 @@ bool wait_for_nav2_services(const rclcpp::Node::SharedPtr & node, double timeout
   bool amcl_ready = false;
   bool bt_ready = false;
 
-  while (rclcpp::ok()) {
+  while (!stop_requested()) {
     const auto services = node->get_service_names_and_types();
     amcl_ready = services.find("/amcl/get_state") != services.end();
     bt_ready = services.find("/bt_navigator/get_state") != services.end();
@@ -270,7 +304,7 @@ bool wait_for_robot_pose(const rclcpp::Node::SharedPtr & node, double timeout_s)
   const auto deadline = std::chrono::steady_clock::now() +
     std::chrono::milliseconds(static_cast<long>(timeout_s * 1000.0));
 
-  while (rclcpp::ok() && !robot_pose_valid) {
+  while (!stop_requested() && !robot_pose_valid) {
     rclcpp::spin_some(node);
     refresh_robot_pose(node);
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -304,7 +338,7 @@ void run_search(
   double goal_timeout = MIN_GOAL_TIMEOUT;
   std::string home_status = "not attempted";
 
-  while (rclcpp::ok() && state != DONE) {
+  while (!stop_requested() && state != DONE) {
     switch (state) {
       case SEND_GOAL: {
         const MapWaypoint & waypoint = WAYPOINTS[waypoint_index];
@@ -342,7 +376,10 @@ void run_search(
         const Outcome outcome = wait_for_task(navigator, node, goal_timeout);
 
         if (outcome == Outcome::SHUTDOWN) {
-          RCLCPP_WARN(node->get_logger(), "Shutdown requested; abandoning the search.");
+          RCLCPP_WARN(
+            node->get_logger(),
+            "Interrupted; cancelling the running goal before exiting.");
+          navigator.CancelTask();
           state = DONE;
           break;
         }
@@ -389,7 +426,10 @@ void run_search(
         const Outcome outcome = wait_for_task(navigator, node, SPIN_TIMEOUT);
 
         if (outcome == Outcome::SHUTDOWN) {
-          RCLCPP_WARN(node->get_logger(), "Shutdown requested; abandoning the search.");
+          RCLCPP_WARN(
+            node->get_logger(),
+            "Interrupted; cancelling the running goal before exiting.");
+          navigator.CancelTask();
           state = DONE;
           break;
         }
@@ -441,6 +481,10 @@ void run_search(
 
         if (outcome == Outcome::SHUTDOWN) {
           home_status = "interrupted";
+          RCLCPP_WARN(
+            node->get_logger(),
+            "Interrupted; cancelling the return home before exiting.");
+          navigator.CancelTask();
           state = DONE;
           break;
         }
@@ -476,7 +520,11 @@ void run_search(
 
 int main(int argc, char ** argv)
 {
-  rclcpp::init(argc, argv);
+  // Signal handling is ours, not rclcpp's: see the interrupt section above.
+  rclcpp::init(
+    argc, argv, rclcpp::InitOptions(), rclcpp::SignalHandlerOptions::None);
+  std::signal(SIGINT, on_interrupt);
+  std::signal(SIGTERM, on_interrupt);
 
   // Same shape as the lab programs: one node created in main(), used by free
   // functions. This is the usual rclcpp structure, not code from the labs.
@@ -526,16 +574,23 @@ int main(int argc, char ** argv)
       navigator.WaitUntilNav2Active();
       RCLCPP_INFO(node->get_logger(), "Nav2 is active.");
 
-      if (rclcpp::ok()) {
+      if (!stop_requested()) {
         run_search(navigator, node, home);
       }
     }
   }
-  // Navigator is destroyed here, while the context is still valid: its destructor
-  // calls CancelTask(), which spins the navigator node and is what cancels a goal
-  // still running when Ctrl+C ends the state machine.
+  // Navigator is destroyed here, before rclcpp::shutdown(), so its destructor's
+  // CancelTask() runs while the context is still valid. The state machine has
+  // already cancelled an interrupted goal itself; this is the backstop.
 
-  RCLCPP_INFO(node->get_logger(), "search finished, exiting.");
+  if (exit_code == 0 && interrupt_signal != 0) {
+    // 128 + the signal number, the shell convention: 130 for SIGINT, 143 for
+    // SIGTERM. The search was interrupted, not completed.
+    exit_code = 128 + static_cast<int>(interrupt_signal);
+  }
+
+  RCLCPP_INFO(
+    node->get_logger(), "search finished, exiting with code %d.", exit_code);
   rclcpp::shutdown();
   return exit_code;
 }
