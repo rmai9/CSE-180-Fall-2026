@@ -46,11 +46,25 @@
 #include <navigation/navigation.hpp>
 
 // ---------------------------------------------------------------------------
-// Search plan, in the map frame.
+// Search plan, in the map frame: derived from the occupancy map, not hand-picked.
 //
-// Both viewpoints are the poses used to photograph the two people in the stage-2
-// detector experiment, so they are known free space 3.5-4 m from a person, facing
-// it. Map-derived viewpoints replace this list in stage 8.
+// docs/experiments/coverage_plan.py loads warehouse.pgm, keeps the floor a person
+// could stand on (free, >= 0.40 m clearance) and the poses the robot can reach
+// (>= 0.30 m clearance, connected to the start pose), and counts a pose as seeing
+// a floor cell when the straight segment between them crosses no occupied or
+// unknown cell and is 2.0-6.0 m long. 2.0 m is the near limit where a standing
+// person is cropped out of the frame; 6.0 m is the conservative end of the
+// measured detection range (step 11).
+//
+// Greedy set cover gives 104 viewpoints for 98.0 % of the 1074.6 m2 of standable
+// floor (21 m2 left in slivers behind shelves); they are ordered as a
+// nearest-neighbour tour from the start pose, and each is given the heading of
+// the floor it is responsible for. The robot then spins a full turn at every
+// viewpoint, so the camera's 71.6 deg horizontal field of view does not
+// constrain the plan -- only range and line of sight do.
+//
+// Re-generate with:
+//   python3 docs/experiments/coverage_plan.py --person-clearance 0.40 --target 0.98
 // ---------------------------------------------------------------------------
 struct MapWaypoint
 {
@@ -61,13 +75,115 @@ struct MapWaypoint
 };
 
 const MapWaypoint WAYPOINTS[] = {
-  {1.00, 2.50, -1.5708, "3.5 m north of person 1, facing -y"},
-  {-12.83, 11.09, 1.3620, "4.0 m south of person 2, facing +y"},
+  {2.90, -21.31, 2.918, "wp 1/104, covers 28 m2"},
+  {4.40, -22.06, 2.845, "wp 2/104, covers 22 m2"},
+  {1.40, -22.81, 1.317, "wp 3/104, covers 26 m2"},
+  {1.40, -18.31, -0.193, "wp 4/104, covers 26 m2"},
+  {2.90, -18.31, -2.984, "wp 5/104, covers 26 m2"},
+  {2.90, -13.81, -3.142, "wp 6/104, covers 25 m2"},
+  {2.90, -10.81, 3.142, "wp 7/104, covers 25 m2"},
+  {2.90, -7.81, -3.130, "wp 8/104, covers 25 m2"},
+  {2.90, -6.31, 2.948, "wp 9/104, covers 27 m2"},
+  {1.40, -6.31, -0.281, "wp 10/104, covers 24 m2"},
+  {-0.10, -9.31, 0.000, "wp 11/104, covers 26 m2"},
+  {-4.60, -9.31, -3.085, "wp 12/104, covers 19 m2"},
+  {-6.10, -10.81, -0.043, "wp 13/104, covers 19 m2"},
+  {-4.60, -12.31, 3.110, "wp 14/104, covers 19 m2"},
+  {-6.10, -13.81, -0.066, "wp 15/104, covers 20 m2"},
+  {-4.60, -15.31, -3.135, "wp 16/104, covers 20 m2"},
+  {-6.10, -16.81, -0.010, "wp 17/104, covers 20 m2"},
+  {-6.10, -21.31, 0.170, "wp 18/104, covers 23 m2"},
+  {-6.10, -24.31, 1.363, "wp 19/104, covers 20 m2"},
+  {-9.10, -24.31, 1.367, "wp 20/104, covers 20 m2"},
+  {-10.60, -22.81, 1.609, "wp 21/104, covers 20 m2"},
+  {-10.60, -19.81, 3.002, "wp 22/104, covers 21 m2"},
+  {-12.10, -19.81, 2.356, "wp 23/104, covers 19 m2"},
+  {-12.10, -16.81, -3.038, "wp 24/104, covers 19 m2"},
+  {-10.60, -16.81, -3.101, "wp 25/104, covers 22 m2"},
+  {-10.60, -13.81, -3.126, "wp 26/104, covers 21 m2"},
+  {-13.60, -15.31, -0.075, "wp 27/104, covers 21 m2"},
+  {-13.60, -12.31, -0.012, "wp 28/104, covers 21 m2"},
+  {-12.10, -4.81, 1.168, "wp 29/104, covers 25 m2"},
+  {-10.60, -4.81, 2.782, "wp 30/104, covers 25 m2"},
+  {-10.60, -3.31, 1.693, "wp 31/104, covers 35 m2"},
+  {-9.10, -1.81, 1.756, "wp 32/104, covers 40 m2"},
+  {-10.60, -0.31, 0.037, "wp 33/104, covers 38 m2"},
+  {-12.10, -1.06, 0.202, "wp 34/104, covers 28 m2"},
+  {-9.10, 2.69, -0.814, "wp 35/104, covers 40 m2"},
+  {-6.10, 4.19, -1.100, "wp 36/104, covers 42 m2"},
+  {-4.60, 3.44, -1.173, "wp 37/104, covers 37 m2"},
+  {-3.10, 2.69, -2.034, "wp 38/104, covers 47 m2"},
+  {-1.60, 4.19, -1.613, "wp 39/104, covers 43 m2"},
+  {1.40, 4.19, -1.600, "wp 40/104, covers 42 m2"},
+  {1.40, 2.69, 1.025, "wp 41/104, covers 45 m2"},
+  {5.90, 4.19, -2.141, "wp 42/104, covers 38 m2"},
+  {5.90, 1.19, 2.660, "wp 43/104, covers 42 m2"},
+  {8.90, 1.19, -1.748, "wp 44/104, covers 37 m2"},
+  {8.90, -0.31, -0.923, "wp 45/104, covers 41 m2"},
+  {10.40, -1.06, -2.689, "wp 46/104, covers 33 m2"},
+  {11.90, 0.44, -2.518, "wp 47/104, covers 25 m2"},
+  {8.90, -3.31, 0.700, "wp 48/104, covers 40 m2"},
+  {8.90, -6.31, 0.096, "wp 49/104, covers 32 m2"},
+  {10.40, -7.81, -0.037, "wp 50/104, covers 34 m2"},
+  {10.40, -10.81, 0.381, "wp 51/104, covers 32 m2"},
+  {11.90, -10.81, 2.639, "wp 52/104, covers 30 m2"},
+  {10.40, -13.81, 0.941, "wp 53/104, covers 29 m2"},
+  {10.40, -15.31, -0.035, "wp 54/104, covers 30 m2"},
+  {8.90, -16.81, -0.038, "wp 55/104, covers 26 m2"},
+  {10.40, -18.31, -0.585, "wp 56/104, covers 26 m2"},
+  {8.90, -19.81, 0.076, "wp 57/104, covers 27 m2"},
+  {10.40, -21.31, 1.692, "wp 58/104, covers 26 m2"},
+  {8.90, -22.81, 1.422, "wp 59/104, covers 23 m2"},
+  {-3.10, -24.31, 1.648, "wp 60/104, covers 22 m2"},
+  {-6.10, -4.81, 1.207, "wp 61/104, covers 28 m2"},
+  {-6.10, -1.81, 1.513, "wp 62/104, covers 38 m2"},
+  {2.90, -3.31, 0.854, "wp 63/104, covers 33 m2"},
+  {8.90, 5.69, 2.887, "wp 64/104, covers 14 m2"},
+  {8.90, 7.19, -2.159, "wp 65/104, covers 15 m2"},
+  {13.40, 5.69, 2.361, "wp 66/104, covers 10 m2"},
+  {14.15, 8.69, 2.612, "wp 67/104, covers 12 m2"},
+  {13.40, 13.19, 2.835, "wp 68/104, covers 26 m2"},
+  {10.40, 13.19, 1.807, "wp 69/104, covers 33 m2"},
+  {8.90, 14.69, -0.070, "wp 70/104, covers 38 m2"},
+  {10.40, 16.19, -1.535, "wp 71/104, covers 39 m2"},
+  {10.40, 19.19, 0.785, "wp 72/104, covers 38 m2"},
+  {10.40, 20.69, -2.120, "wp 73/104, covers 36 m2"},
+  {8.90, 20.69, -0.036, "wp 74/104, covers 37 m2"},
+  {10.40, 23.69, -1.831, "wp 75/104, covers 26 m2"},
+  {7.40, 23.69, -1.491, "wp 76/104, covers 27 m2"},
+  {2.90, 23.69, -1.571, "wp 77/104, covers 26 m2"},
+  {-0.10, 23.69, -1.232, "wp 78/104, covers 23 m2"},
+  {-1.60, 23.69, -0.776, "wp 79/104, covers 18 m2"},
+  {-1.60, 24.44, -1.067, "wp 80/104, covers 17 m2"},
+  {-3.85, 23.69, -0.686, "wp 81/104, covers 12 m2"},
+  {-4.60, 23.69, -0.499, "wp 82/104, covers 10 m2"},
+  {-7.60, 23.69, -2.752, "wp 83/104, covers 7 m2"},
+  {-9.10, 23.69, -2.471, "wp 84/104, covers 9 m2"},
+  {-10.60, 24.44, -1.868, "wp 85/104, covers 12 m2"},
+  {-12.10, 23.69, -1.371, "wp 86/104, covers 12 m2"},
+  {-13.60, 19.94, -0.085, "wp 87/104, covers 14 m2"},
+  {-13.60, 19.19, -0.013, "wp 88/104, covers 17 m2"},
+  {-13.60, 16.19, 0.012, "wp 89/104, covers 17 m2"},
+  {-13.60, 14.69, -0.041, "wp 90/104, covers 17 m2"},
+  {-14.35, 13.19, -0.089, "wp 91/104, covers 15 m2"},
+  {-13.60, 11.69, 0.676, "wp 92/104, covers 15 m2"},
+  {-13.60, 10.19, 1.142, "wp 93/104, covers 12 m2"},
+  {-7.60, 13.19, -0.347, "wp 94/104, covers 21 m2"},
+  {-6.10, 11.69, 2.076, "wp 95/104, covers 26 m2"},
+  {-6.10, 10.94, 1.793, "wp 96/104, covers 22 m2"},
+  {-4.60, 13.19, 1.114, "wp 97/104, covers 28 m2"},
+  {-3.10, 14.69, -1.387, "wp 98/104, covers 26 m2"},
+  {-1.60, 13.19, 1.116, "wp 99/104, covers 27 m2"},
+  {-0.10, 13.19, 1.132, "wp 100/104, covers 28 m2"},
+  {2.90, 14.69, -1.666, "wp 101/104, covers 29 m2"},
+  {6.65, 13.19, 1.440, "wp 102/104, covers 26 m2"},
+  {7.40, 13.19, 1.272, "wp 103/104, covers 33 m2"},
+  {-9.10, 19.94, 0.707, "wp 104/104, covers 6 m2"},
 };
 
 const std::size_t WAYPOINT_COUNT = sizeof(WAYPOINTS) / sizeof(WAYPOINTS[0]);
 
-const double SPIN_ANGLE = 1.57;      // rad, a quarter turn at each viewpoint
+const double SPIN_ANGLE = 6.283185307179586;  // rad, a full turn at each viewpoint
 const double SPIN_TIMEOUT = 60.0;    // s of wall clock
 
 // Goal deadline. Nav2's own progress checker already aborts a goal that stops
