@@ -24,7 +24,6 @@
 #include <memory>
 #include <string>
 #include <thread>
-#include <utility>
 #include <unistd.h>
 
 #include <rclcpp/rclcpp.hpp>
@@ -292,10 +291,6 @@ struct PersonCandidate
   double sum_y = 0.0;
   int sightings = 0;
   float best_score = 0.0f;
-  // Recent sighting positions, so candidates of the same person can be recognised
-  // by their nearest individual sightings rather than by their means (see
-  // merge_candidates()).
-  std::vector<std::pair<double, double>> pts;
   double x() const {return sum_x / sightings;}
   double y() const {return sum_y / sightings;}
 };
@@ -416,16 +411,31 @@ double stamp_seconds(const builtin_interfaces::msg::Time & stamp)
   return rclcpp::Time(stamp).seconds();
 }
 
-// Add one map-frame sighting to the nearest candidate within MERGE_RADIUS, or
-// start a new candidate.
+// How far a sighting may sit from a candidate's mean and still be taken as that
+// person.
+//
+// A candidate with many sightings has a mean that is stable to a few centimetres,
+// while its individual placements still scatter by up to ~1 m depending on which
+// viewpoint saw the person. A fixed 0.6 m gate therefore seeds a second "person"
+// for somebody already found. The gate widens as support grows - 0.6 m for a fresh
+// candidate, 1.2 m once it has eight sightings - so strays join their person
+// instead of becoming duplicates. It stays well below the 1.5 m at which two
+// people must remain distinct.
+double association_gate(int sightings)
+{
+  return MERGE_RADIUS + 0.075 * std::min(sightings, 8);
+}
+
+// Add one map-frame sighting to the nearest candidate whose gate it falls inside,
+// or start a new candidate.
 void add_sighting(const rclcpp::Node::SharedPtr & node, double x, double y, float score)
 {
   PersonCandidate * nearest = nullptr;
-  double nearest_distance = MERGE_RADIUS;
+  double nearest_distance = std::numeric_limits<double>::infinity();
 
   for (PersonCandidate & candidate : candidates) {
     const double d = std::hypot(candidate.x() - x, candidate.y() - y);
-    if (d <= nearest_distance) {
+    if (d <= association_gate(candidate.sightings) && d < nearest_distance) {
       nearest = &candidate;
       nearest_distance = d;
     }
@@ -440,10 +450,6 @@ void add_sighting(const rclcpp::Node::SharedPtr & node, double x, double y, floa
   nearest->sum_y += y;
   nearest->sightings += 1;
   nearest->best_score = std::max(nearest->best_score, score);
-  nearest->pts.emplace_back(x, y);
-  if (nearest->pts.size() > 80) {
-    nearest->pts.erase(nearest->pts.begin());
-  }
 
   if (nearest->sightings == CONFIRM_SIGHTINGS) {
     RCLCPP_INFO(
@@ -453,16 +459,17 @@ void add_sighting(const rclcpp::Node::SharedPtr & node, double x, double y, floa
   }
 }
 
-// Merge candidates that have drifted to within MERGE_RADIUS of each other.
+// Merge two candidates whose smooth means have come within MERGE_RADIUS of each
+// other, and only on that condition.
 //
-// Association alone cannot fix this. A new sighting is compared with a candidate's
-// running mean, so two clusters that formed more than M apart can never join, even
-// when their means later converge: one person seen from many places ends up reported
-// two to four times (default world: 6 candidates for 2 people, with pairs as close as
-// 0.28 m). Absorbing the later seed into the earlier one keeps the estimate a
-// sighting-weighted mean and keeps the sighting count honest, and it lets two
-// single-sighting clusters that belong to the same person reach CONFIRM_SIGHTINGS
-// together instead of being dropped.
+// The condition matters. An earlier version also joined candidates whose closest
+// individual sightings were within M, which did absorb duplicates but could chain:
+// with ~0.35 m of scatter per placement, two different people 1.5 m apart ended up
+// in one candidate in most arrangements, and a fused pair costs a person and its
+// accuracy at once. Duplicates are prevented at the other end instead, by the
+// support-dependent gate in association_gate(), so this rule can stay strict: two
+// people 1.5 m apart keep means 1.5 m apart and cannot be merged however their
+// individual placements scatter.
 void merge_candidates(const rclcpp::Node::SharedPtr & node)
 {
   bool merged = true;
@@ -470,25 +477,10 @@ void merge_candidates(const rclcpp::Node::SharedPtr & node)
     merged = false;
     for (std::size_t i = 0; i < candidates.size() && !merged; ++i) {
       for (std::size_t j = i + 1; j < candidates.size(); ++j) {
-        const double means_gap = std::hypot(
+        const double gap = std::hypot(
           candidates[i].x() - candidates[j].x(),
           candidates[i].y() - candidates[j].y());
-
-        // A person's own sightings scatter by up to about a metre (depth, which
-        // point of the body the box centres on, robot pose), so the means of two
-        // clusters that are the same person can sit 1-2 m apart and a mean-to-mean
-        // test never joins them. Linking on the closest pair of sightings instead
-        // keeps the 0.6 m criterion meaningful: two people standing metres apart
-        // never have touching sightings, while the satellites of one person always
-        // do. Reported in the log as the sighting gap, with the mean gap for context.
-        double gap = std::numeric_limits<double>::infinity();
-        for (const auto & p : candidates[i].pts) {
-          for (const auto & q : candidates[j].pts) {
-            gap = std::min(gap, std::hypot(p.first - q.first, p.second - q.second));
-          }
-        }
-
-        if (gap > MERGE_RADIUS && means_gap > MERGE_RADIUS) {
+        if (gap > MERGE_RADIUS) {
           continue;
         }
 
@@ -497,18 +489,11 @@ void merge_candidates(const rclcpp::Node::SharedPtr & node)
         candidates[i].sightings += candidates[j].sightings;
         candidates[i].best_score =
           std::max(candidates[i].best_score, candidates[j].best_score);
-        for (const auto & p : candidates[j].pts) {
-          candidates[i].pts.push_back(p);
-        }
-        while (candidates[i].pts.size() > 80) {
-          candidates[i].pts.erase(candidates[i].pts.begin());
-        }
 
         RCLCPP_INFO(
           node->get_logger(),
-          "Merged two candidates (sightings %.2f m apart, means %.2f m) -> "
-          "map x=%.2f y=%.2f, %d sightings.",
-          gap, means_gap, candidates[i].x(), candidates[i].y(), candidates[i].sightings);
+          "Merged two candidates %.2f m apart -> map x=%.2f y=%.2f, %d sightings.",
+          gap, candidates[i].x(), candidates[i].y(), candidates[i].sightings);
 
         candidates.erase(candidates.begin() + j);
         merged = true;
