@@ -21,6 +21,40 @@ plan is based on.
 
 ---
 
+## Run it on a fresh container
+
+A clone is not enough: three of the steps below live outside the repository, and one
+parameter change only takes effect after a rebuild.
+
+```bash
+# 1. Dependency that is not in the course image (`discover` needs it to build).
+sudo apt-get install -y ros-jazzy-onnxruntime-vendor
+
+# 2. Build. `gazeboenvs` owns the Nav2 parameters and its launch file reads the
+#    INSTALLED copy, so editing src alone changes nothing.
+colcon build --packages-select gazeboenvs      # in /MRTP/MRTP
+colcon build --packages-select search          # in /MRTP/CSE180
+
+# 3. The simulated robot's own speed cap is in an installed URDF, not in the repo.
+scripts/raise_sim_speed_limit.sh               # 0.5 -> 1.5 m/s, keeps a .orig backup
+
+# 4. Simulation, scene, run.
+ros2 launch gazeboenvs tb4_warehouse.launch.py headless:=True
+python3 scripts/spawn_people.py                # people.csv: the scene, created at run time
+scripts/tune_nav2_runtime.sh                   # lifecycle bond timeout 4 -> 10 s, once Nav2 is up
+ros2 launch search search.launch.py publish_debug_image:=false
+```
+
+| Step | Why "clone and build" is not enough |
+|---|---|
+| `ros-jazzy-onnxruntime-vendor` | not in `ghcr.io/ucmercedrobotics/mrtp`; noted in `package.xml`, and without it `colcon build` cannot resolve `discover` |
+| `colcon build --packages-select gazeboenvs` | the launch file loads `/MRTP/MRTP/install/gazeboenvs/share/gazeboenvs/params/nav2_params_wh_tb4.yaml`, so a parameter edit in `src` has no effect until the package is rebuilt |
+| `raise_sim_speed_limit.sh` | `<max_linear_velocity>` is in `nav2_minimal_tb4_description`, an installed ROS package: until it is raised, the robot drives at 0.5 m/s whatever Nav2 commands (measured) |
+| `tune_nav2_runtime.sh` | `bond_timeout` belongs to `nav2_bringup`'s lifecycle managers and is ignored in the yaml; at 4 s a CPU spike was enough to kill Nav2 mid-tour |
+| `spawn_people.py` | `warehouse.sdf` is installed too, so the scene's people are created through `/world/warehouse/create` at run time rather than living in the world file |
+
+---
+
 ## A. Current implementation status
 
 ### What the package does now
