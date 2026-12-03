@@ -291,6 +291,7 @@ struct Pending
 
 struct PersonCandidate
 {
+  int id = 0;                    // stable across merges: markers and the report use it
   double sum_x = 0.0;
   double sum_y = 0.0;
   int sightings = 0;
@@ -301,7 +302,6 @@ struct PersonCandidate
 
 struct ProjectionStats
 {
-  std::size_t boxes = 0;
   std::size_t agreed = 0;        // depth and lidar within tolerance: depth used
   std::size_t disagreed = 0;     // both present but apart: lidar used
   std::size_t depth_only = 0;    // no usable lidar return
@@ -316,6 +316,7 @@ std::deque<sensor_msgs::msg::Image::ConstSharedPtr> depth_images;
 std::deque<Pending> pending_detections;
 sensor_msgs::msg::CameraInfo::ConstSharedPtr camera_info;
 std::vector<PersonCandidate> candidates;
+int next_candidate_id = 1;       // sources of PersonCandidate::id
 ProjectionStats projection_stats;
 std::string last_projection_tf_error;
 
@@ -448,6 +449,7 @@ void add_sighting(const rclcpp::Node::SharedPtr & node, double x, double y, floa
   if (nearest == nullptr) {
     candidates.emplace_back();
     nearest = &candidates.back();
+    nearest->id = next_candidate_id++;
   }
 
   nearest->sum_x += x;
@@ -457,8 +459,8 @@ void add_sighting(const rclcpp::Node::SharedPtr & node, double x, double y, floa
 
   if (nearest->sightings == CONFIRM_SIGHTINGS) {
     RCLCPP_INFO(
-      node->get_logger(), "Person %zu confirmed at map x=%.2f y=%.2f (score %.2f).",
-      static_cast<std::size_t>(nearest - candidates.data()) + 1,
+      node->get_logger(), "Person %d confirmed at map x=%.2f y=%.2f (score %.2f).",
+      nearest->id,
       nearest->x(), nearest->y(), nearest->best_score);
   }
 }
@@ -507,8 +509,9 @@ void merge_candidates(const rclcpp::Node::SharedPtr & node)
 
         RCLCPP_INFO(
           node->get_logger(),
-          "Merged two candidates %.2f m apart -> map x=%.2f y=%.2f, %d sightings.",
-          gap, candidates[i].x(), candidates[i].y(), candidates[i].sightings);
+          "Merged person %d into person %d (%.2f m apart) -> map x=%.2f y=%.2f, %d sightings.",
+          candidates[j].id, candidates[i].id, gap,
+          candidates[i].x(), candidates[i].y(), candidates[i].sightings);
 
         candidates.erase(candidates.begin() + j);
         merged = true;
@@ -558,7 +561,7 @@ void publish_markers(const rclcpp::Node::SharedPtr & node)
     sphere.header.frame_id = MAP_FRAME;
     sphere.header.stamp = node->now();
     sphere.ns = "people";
-    sphere.id = static_cast<int>(i);
+    sphere.id = c.id;
     sphere.type = visualization_msgs::msg::Marker::SPHERE;
     sphere.action = visualization_msgs::msg::Marker::ADD;
     sphere.pose.position.x = c.x();
@@ -705,7 +708,6 @@ Projection project_detections(
   const tf2::Vector3 camera_in_map = map_from_camera.getOrigin();
 
   for (const auto & detection : msg.detections) {
-    ++projection_stats.boxes;
     const double u = detection.bbox.center.position.x;
     const double v = detection.bbox.center.position.y;
     const double w = detection.bbox.size_x;
@@ -1026,8 +1028,8 @@ void report_people(const rclcpp::Node::SharedPtr & node)
     if (c.sightings >= CONFIRM_SIGHTINGS) {
       ++confirmed;
       RCLCPP_INFO(
-        node->get_logger(), "  person %zu: map x=%.2f y=%.2f, %d sightings, best score %.2f",
-        i + 1, c.x(), c.y(), c.sightings, c.best_score);
+        node->get_logger(), "  person %d: map x=%.2f y=%.2f, %d sightings, best score %.2f",
+        c.id, c.x(), c.y(), c.sightings, c.best_score);
     }
   }
   RCLCPP_INFO(
