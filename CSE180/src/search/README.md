@@ -3,12 +3,14 @@
 Package that will make the TurtleBot4 search the warehouse map for people, report where
 they are, and drive back home.
 
-**Status: stage 3 — navigation-only search state machine.** The robot drives two map-frame
-viewpoints, spins once at each, and drives back to the pose it saved at startup, with
-per-goal deadlines and cancellation. There is still no perception and no detector ROS
-package. This README is the project's development record: it carries forward the verified
-environment facts, the runtime interfaces and the external detector experiment, so later
-stages do not have to rediscover them.
+**Status: full tour with perception.** `discover` (YOLOv8n ONNX) and `search` run
+together: 104 viewpoints derived from the occupancy map, a full turn at each, depth-primary
+person localisation with a lidar cross-check, 0.6 m merging, a live `MarkerArray` on
+`/people_markers`, and a return to the home pose. The default-world run is recorded in
+[`docs/results_default_world.md`](docs/results_default_world.md): both people localised to
+0.19 m, but each is still reported as two to four candidates — that file gives the cause
+and the proposed fix. This README remains the development record: verified environment
+facts, runtime interfaces, and the detector experiments the plan is based on.
 
 ---
 
