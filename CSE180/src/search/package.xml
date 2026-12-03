@@ -23,6 +23,8 @@
        ament_index_cpp to find the installed model. -->
   <depend>sensor_msgs</depend>
   <depend>vision_msgs</depend>
+  <!-- search node: /people_markers, one marker per person found -->
+  <depend>visualization_msgs</depend>
   <depend>cv_bridge</depend>
   <depend>ament_index_cpp</depend>
   <depend>onnxruntime_vendor</depend>

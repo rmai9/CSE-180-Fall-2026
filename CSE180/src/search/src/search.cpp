@@ -36,6 +36,7 @@
 #include <sensor_msgs/msg/image.hpp>
 #include <sensor_msgs/msg/laser_scan.hpp>
 #include <vision_msgs/msg/detection2_d_array.hpp>
+#include <visualization_msgs/msg/marker_array.hpp>
 
 #include <tf2/exceptions.hpp>
 #include <tf2/LinearMath/Transform.h>
@@ -259,6 +260,7 @@ const std::string DETECTIONS_TOPIC = "detections";
 const std::string SCAN_TOPIC = "/scan";
 const std::string CAMERA_INFO_TOPIC = "/rgbd_camera/camera_info";
 const std::string DEPTH_TOPIC = "/rgbd_camera/depth_image";
+const std::string MARKER_TOPIC = "people_markers";
 
 const double SCAN_MATCH_TOLERANCE = 0.06;  // s between image and scan stamps (scan at 10 Hz)
 const double PENDING_TIMEOUT = 1.0;        // s of wall clock to wait for TF / depth / a scan
@@ -308,6 +310,9 @@ sensor_msgs::msg::CameraInfo::ConstSharedPtr camera_info;
 std::vector<PersonCandidate> candidates;
 ProjectionStats projection_stats;
 std::string last_projection_tf_error;
+
+// Live visualisation of the people found so far (see publish_markers()).
+rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr marker_pub;
 
 // Quaternion to yaw. Same formula as the odometry callback in patrol.cpp, just
 // moved into a free function.
@@ -436,6 +441,77 @@ void add_sighting(const rclcpp::Node::SharedPtr & node, double x, double y, floa
 }
 
 enum class Projection { DONE, RETRY };
+
+// ---------------------------------------------------------------------------
+// Live visualisation: one marker per person confirmed so far.
+//
+// Called whenever a batch of boxes has been placed, so RViz shows the robot's
+// current belief while the search is still running, and once more at the end.
+// Marker ids follow the candidate index, so a person seen again updates its own
+// marker instead of adding another one. Only confirmed people get a marker -- a
+// single sighting is not a person yet (CONFIRM_SIGHTINGS). The publisher is
+// transient-local, so an RViz started halfway through the tour receives the
+// latest set immediately instead of waiting for the next sighting.
+// ---------------------------------------------------------------------------
+void publish_markers(const rclcpp::Node::SharedPtr & node)
+{
+  if (!marker_pub) {
+    return;
+  }
+
+  static bool cleared = false;
+  visualization_msgs::msg::MarkerArray array;
+
+  if (!cleared) {
+    // Clear whatever a previous run left in RViz before adding this run's people.
+    visualization_msgs::msg::Marker clear;
+    clear.header.frame_id = MAP_FRAME;
+    clear.header.stamp = node->now();
+    clear.action = visualization_msgs::msg::Marker::DELETEALL;
+    array.markers.push_back(clear);
+    cleared = true;
+  }
+
+  for (std::size_t i = 0; i < candidates.size(); ++i) {
+    const PersonCandidate & c = candidates[i];
+    if (c.sightings < CONFIRM_SIGHTINGS) {
+      continue;
+    }
+
+    visualization_msgs::msg::Marker sphere;
+    sphere.header.frame_id = MAP_FRAME;
+    sphere.header.stamp = node->now();
+    sphere.ns = "people";
+    sphere.id = static_cast<int>(i);
+    sphere.type = visualization_msgs::msg::Marker::SPHERE;
+    sphere.action = visualization_msgs::msg::Marker::ADD;
+    sphere.pose.position.x = c.x();
+    sphere.pose.position.y = c.y();
+    sphere.pose.position.z = 0.6;
+    sphere.pose.orientation.w = 1.0;
+    sphere.scale.x = 0.5;
+    sphere.scale.y = 0.5;
+    sphere.scale.z = 0.5;
+    sphere.color.r = 0.1f;
+    sphere.color.g = 0.9f;
+    sphere.color.b = 0.2f;
+    sphere.color.a = 0.9f;
+    array.markers.push_back(sphere);
+
+    visualization_msgs::msg::Marker label = sphere;
+    label.id = static_cast<int>(i) + 1000;
+    label.type = visualization_msgs::msg::Marker::TEXT_VIEW_FACING;
+    label.pose.position.z = 1.3;
+    label.scale.z = 0.3;
+    label.color.r = 1.0f;
+    label.color.g = 1.0f;
+    label.color.b = 1.0f;
+    label.text = "P" + std::to_string(i + 1) + " (" + std::to_string(c.sightings) + ")";
+    array.markers.push_back(label);
+  }
+
+  marker_pub->publish(array);
+}
 
 // Median of the finite depths in the central part of a box, or NaN.
 double box_depth(const sensor_msgs::msg::Image & depth, double u, double v, double w, double h)
@@ -650,6 +726,7 @@ Projection project_detections(
       score, range, chosen.x(), chosen.y(), source);
     add_sighting(node, chosen.x(), chosen.y(), score);
   }
+  publish_markers(node);
   return Projection::DONE;
 }
 
@@ -864,6 +941,8 @@ void report_people(const rclcpp::Node::SharedPtr & node)
   RCLCPP_INFO(
     node->get_logger(), "People found: %zu (plus %zu single sightings ignored).",
     confirmed, candidates.size() - confirmed);
+
+  publish_markers(node);  // final set, in case the last batch changed nothing
 }
 
 // ---------------------------------------------------------------------------
@@ -1105,6 +1184,10 @@ int main(int argc, char ** argv)
         pending_detections.push_back({msg, std::chrono::steady_clock::now()});
       }
     });
+
+  // Transient-local so an RViz started late still gets the current people.
+  marker_pub = node->create_publisher<visualization_msgs::msg::MarkerArray>(
+    MARKER_TOPIC, rclcpp::QoS(1).transient_local());
 
   int exit_code = 0;
 
