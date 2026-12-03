@@ -440,6 +440,49 @@ void add_sighting(const rclcpp::Node::SharedPtr & node, double x, double y, floa
   }
 }
 
+// Merge candidates that have drifted to within MERGE_RADIUS of each other.
+//
+// Association alone cannot fix this. A new sighting is compared with a candidate's
+// running mean, so two clusters that formed more than M apart can never join, even
+// when their means later converge: one person seen from many places ends up reported
+// two to four times (default world: 6 candidates for 2 people, with pairs as close as
+// 0.28 m). Absorbing the later seed into the earlier one keeps the estimate a
+// sighting-weighted mean and keeps the sighting count honest, and it lets two
+// single-sighting clusters that belong to the same person reach CONFIRM_SIGHTINGS
+// together instead of being dropped.
+void merge_candidates(const rclcpp::Node::SharedPtr & node)
+{
+  bool merged = true;
+  while (merged) {
+    merged = false;
+    for (std::size_t i = 0; i < candidates.size() && !merged; ++i) {
+      for (std::size_t j = i + 1; j < candidates.size(); ++j) {
+        const double gap = std::hypot(
+          candidates[i].x() - candidates[j].x(),
+          candidates[i].y() - candidates[j].y());
+        if (gap > MERGE_RADIUS) {
+          continue;
+        }
+
+        candidates[i].sum_x += candidates[j].sum_x;
+        candidates[i].sum_y += candidates[j].sum_y;
+        candidates[i].sightings += candidates[j].sightings;
+        candidates[i].best_score =
+          std::max(candidates[i].best_score, candidates[j].best_score);
+
+        RCLCPP_INFO(
+          node->get_logger(),
+          "Merged two candidates %.2f m apart -> map x=%.2f y=%.2f, %d sightings.",
+          gap, candidates[i].x(), candidates[i].y(), candidates[i].sightings);
+
+        candidates.erase(candidates.begin() + j);
+        merged = true;
+        break;
+      }
+    }
+  }
+}
+
 enum class Projection { DONE, RETRY };
 
 // ---------------------------------------------------------------------------
@@ -459,18 +502,16 @@ void publish_markers(const rclcpp::Node::SharedPtr & node)
     return;
   }
 
-  static bool cleared = false;
   visualization_msgs::msg::MarkerArray array;
 
-  if (!cleared) {
-    // Clear whatever a previous run left in RViz before adding this run's people.
-    visualization_msgs::msg::Marker clear;
-    clear.header.frame_id = MAP_FRAME;
-    clear.header.stamp = node->now();
-    clear.action = visualization_msgs::msg::Marker::DELETEALL;
-    array.markers.push_back(clear);
-    cleared = true;
-  }
+  // Clear the whole namespace every time rather than once per run: merging
+  // candidates renumbers them, so markers of people that no longer exist would
+  // otherwise stay in RViz for ever.
+  visualization_msgs::msg::Marker clear;
+  clear.header.frame_id = MAP_FRAME;
+  clear.header.stamp = node->now();
+  clear.action = visualization_msgs::msg::Marker::DELETEALL;
+  array.markers.push_back(clear);
 
   for (std::size_t i = 0; i < candidates.size(); ++i) {
     const PersonCandidate & c = candidates[i];
@@ -726,6 +767,7 @@ Projection project_detections(
       score, range, chosen.x(), chosen.y(), source);
     add_sighting(node, chosen.x(), chosen.y(), score);
   }
+  merge_candidates(node);
   publish_markers(node);
   return Projection::DONE;
 }
