@@ -81,8 +81,13 @@ def main():
         uri = MODELS.get(r['model'].strip().lower(), r['model'].strip())
         sdf = SDF.format(uri=uri, name=r['name'], x=float(r['x']), y=float(r['y']),
                          yaw=float(r['yaw']))
-        req = 'name: "%s", sdf: %s, pose: {position: {x: %.3f, y: %.3f, z: 0.01}}' % (
-            r['name'], repr(sdf).replace("'", '"'), float(r['x']), float(r['y']))
+        # Pass a file, not the SDF text: the text-format request parser chokes on
+        # the quotes inside an inline "sdf" string (verified: every create failed
+        # with "Unable to create request of type[gz.msgs.EntityFactory]").
+        path = '/tmp/person_%s.sdf' % r['name']
+        pathlib.Path(path).write_text(sdf)
+        req = 'name: "%s", sdf_filename: "%s", pose: {position: {x: %.3f, y: %.3f, z: 0.01}}' % (
+            r['name'], path, float(r['x']), float(r['y']))
         ok, msg = call('create', req)
         if not ok:
             failures += 1
