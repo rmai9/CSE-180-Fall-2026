@@ -16,14 +16,17 @@ Two rules now, and the distinction is the point:
    placements still scatter by up to ~1 m from viewpoint to viewpoint, so a fixed
    0.6 m gate seeded a second "person" for someone already found.
 2. **Merging** (`merge_candidates`). Two candidates join only when their means are
-   within `MERGE_RADIUS` (0.6 m). Nothing else.
+   within `MERGE_RADIUS` (0.6 m) **and** at most one of them already has
+   `ESTABLISHED_SIGHTINGS` (3) sightings. Merging exists to absorb a seed into a person
+   already found; once both candidates stand for a person, they are never joined,
+   however close their means drift.
 
 The previous version also merged candidates whose individual *sightings* came within
 0.6 m. That absorbed strays but it chained: with the ~0.35 m scatter the earlier runs
 show, two different people 1.5 m apart had sightings that touched, so they collapsed
 into one candidate in most arrangements. Strays are now prevented at association time
-instead, which lets the merge rule stay strict — two people 1.5 m apart keep means
-1.5 m apart and cannot be merged however their placements scatter.
+instead, and the merge that remains is bounded structurally: a pair 1.5 m apart can
+neither be chained by their sightings nor absorbed once both have been seen three times.
 
 ## The scene
 
@@ -53,9 +56,9 @@ two, not be excused by weak coverage. Both were confirmed against Gazebo at exac
 
 ## Result
 
-Two independent runs of the scene, both with the strict merge rule. Run B is the one
-whose numbers are quoted in the tables below, because it is also the run with the
-corrected box counters.
+Three runs of the scene. Run B is the one whose per-person table is below, because it
+is also the run with the corrected box counters; run C adds the structural merge guard
+and is quoted alongside it.
 
 | Person | Reported | Error |
 |---|---|---|
@@ -78,17 +81,24 @@ The regression is the pair: reported at (5.78, −1.91) and (7.32, −1.90), i.e
 apart** — both people, at the right places, one candidate each. Under the previous
 rule the same arrangement fused them into a single report in most trials. Run A
 reported them at (5.75, −1.89) and (7.30, −1.93), 1.55 m apart, 0.11 m and 0.09 m:
-the two runs agree, so this is not a lucky draw.
+the runs agree, so this is not a lucky draw.
+
+Run C, with the structural guard, keeps them apart as well: (5.76, −1.91) and
+(7.29, −1.88), **1.53 m apart**, with 55 and 60 sightings each — both long past
+`ESTABLISHED_SIGHTINGS`, so they are exempt from merging by construction. That run
+logged **no merges at all**: the support-dependent association gate absorbed every
+stray before it ever became a candidate, which is what the structural rule expects.
 
 ### The tour
 
-| | Run A | Run B |
-|---|---|---|
-| Waypoints reached | 104/104 | **104/104** |
-| Failed goals | 0 | **0** |
-| Spins | 104, none aborted | 104, none aborted |
-| Home | 0.23 m from the saved pose | **0.26 m** |
-| Duration | 1454 s (24:14) | **1424 s (23:44)** |
+| | Run A | Run B | Run C (structural guard) |
+|---|---|---|---|
+| Waypoints reached | 104/104 | 104/104 | **104/104** |
+| Failed goals | 0 | 0 | **0** |
+| Spins | 104, none aborted | 104, none aborted | 104, none aborted |
+| Home | 0.23 m | 0.26 m | **0.06 m** |
+| Merges logged | 138 | ~140 | **0** |
+| Duration | 1454 s (24:14) | 1424 s (23:44) | **1434 s (23:54)** |
 
 Two minutes slower than the ten-person scene: twelve people mean more detections per
 frame, and the detector is the slow part of the loop.
@@ -105,7 +115,9 @@ height; 0 had no depth image or transform.
 ```
 
 422 placed + 362 no range + 20 rejected + 0 missing = **804**, which is the number of
-boxes seen. Before the fix a height-rejected box was counted both in a placement
+boxes seen. Run C balances the same way: `826 seen; placed 421 (347 agreeing, 15 lidar,
+51 depth only, 8 lidar only); dropped: 386 no range, 19 implausible height; 0 missing`,
+and 421 + 386 + 19 + 0 = 826. Before the fix a height-rejected box was counted both in a placement
 source and in the drop count, which is why the ten-person run printed "719 placed"
 with components adding to 758 and a true placed count of 304. The breakdowns in
 `docs/results_speed_3x.md` and `docs/results_ten_people.md` predate the fix and are

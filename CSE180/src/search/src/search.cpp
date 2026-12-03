@@ -278,6 +278,9 @@ const double MAX_PERSON_RANGE = 6.0;       // m; the plan's reliable 2-6 m band.
 const double MIN_PERSON_HEIGHT = 1.2;      // m, only checked when the box is not cut off
 const double MAX_PERSON_HEIGHT = 2.2;      // m
 const double MERGE_RADIUS = 0.6;           // m between sightings of the same person (M)
+// Sightings at which a candidate stands for a person rather than a seed; from then
+// on it is never merged into another candidate (see merge_candidates()).
+const int ESTABLISHED_SIGHTINGS = 3;
 const int CONFIRM_SIGHTINGS = 2;           // sightings before a candidate counts as a person
 
 struct Pending
@@ -478,6 +481,17 @@ void merge_candidates(const rclcpp::Node::SharedPtr & node)
     merged = false;
     for (std::size_t i = 0; i < candidates.size() && !merged; ++i) {
       for (std::size_t j = i + 1; j < candidates.size(); ++j) {
+        // Structural half of the guard: merging exists to absorb a seed (a candidate
+        // that has just appeared, one or two sightings) into a person already found.
+        // Once both candidates have three sightings they each stand for a person, and
+        // they are never joined however close their means drift - the mean-distance
+        // test alone would only make that unlikely, not impossible.
+        if (candidates[i].sightings >= ESTABLISHED_SIGHTINGS &&
+          candidates[j].sightings >= ESTABLISHED_SIGHTINGS)
+        {
+          continue;
+        }
+
         const double gap = std::hypot(
           candidates[i].x() - candidates[j].x(),
           candidates[i].y() - candidates[j].y());

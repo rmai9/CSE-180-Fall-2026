@@ -7,7 +7,8 @@ they are, and drive back home.
 (YOLOv8n ONNX) and `search` run together: 104 viewpoints derived from the occupancy map, a
 full turn at each, depth-primary person localisation with a lidar cross-check, merging (a
 sighting joins a candidate whose gate it falls inside, and two candidates merge only when
-their means are within 0.6 m), a live `MarkerArray` on `/people_markers`, and a return to
+their means are within 0.6 m and at most one of them already has three sightings), a live
+`MarkerArray` on `/people_markers`, and a return to
 the home pose. Run records: [`docs/results_default_world.md`](docs/results_default_world.md)
 (the two original people), [`docs/results_ten_people.md`](docs/results_ten_people.md) (ten
 people, 10/10 within 0.22 m) and
