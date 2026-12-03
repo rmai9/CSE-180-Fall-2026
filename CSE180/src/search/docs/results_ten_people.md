@@ -4,6 +4,10 @@ The assignment's checking step wants the search validated against a world with t
 one of them partly hidden behind a shelf and at least one in floor the plan covers poorly.
 `docs/scenario_ten_people.md` describes that world; this is the run that validates against it.
 
+> **Status: historical scene.** `scripts/people.csv` has since been scrambled and the merge
+> rule changed again (a structural guard). The current scene and its results are in
+> `results_regression_scene.md`; this file is the ten-person validation as it stood.
+
 ## Result
 
 Ten people in the world, ten people reported, each within 22 cm of where it really is. No

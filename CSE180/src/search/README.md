@@ -481,10 +481,14 @@ frames**, not validated settings.
   `warehouse.sdf`) so a "walking" person does not actually move.
 * Assumed the depth at the box centre lands on the person's surface; the agreement in the
   table supports this in these frames but does not prove it for other viewpoints.
-* Not tested: any second person in the same frame, added people, moving people, different
-  lighting, distance beyond 8 m, detection while the robot is driving (all frames were
-  captured with the robot stationary after a teleport), and the detector running as a ROS
-  node with a 10 Hz stream.
+* Not tested at the time: any second person in the same frame, added people, moving people,
+  different lighting, distance beyond 8 m, detection while the robot is driving (all frames
+  were captured with the robot stationary after a teleport), and the detector running as a
+  ROS node with a 10 Hz stream.
+* **Since then:** the scene runs put ten to twelve people in front of the camera at once, so
+  "a second person in the same frame", "added people" and "detection while driving" are all
+  exercised now (`docs/results_regression_scene.md`). Moving people, other lighting and the
+  10 Hz stream remain untested — the node runs at 2 Hz by design.
 
 ### D.7 Measured detection range of the `discover` node (plan step 11)
 
@@ -524,8 +528,10 @@ head-cropping misses.
 Differences from the plan as written: the plan said to drive by teleop and use the TF pose.
 Teleports with Gazebo ground truth were used instead, so the distances are exact and
 repeatable. It also said to add a Fuel person standing sideways. Person 1 viewed from the
-east is side-on (yaw 1.57) and covers that case without changing the world. Not tested:
-detection while driving, people other than these two meshes, and distances beyond 9.5 m.
+east is side-on (yaw 1.57) and covers that case without changing the world. Not tested at
+the time: detection while driving, people other than these two meshes, and distances beyond
+9.5 m. The first two have since been covered by the ten- and twelve-person scenes; the range
+limit is now enforced as `MAX_PERSON_RANGE` = 6 m.
 
 ### D.8 Confidence threshold (plan step 12)
 
@@ -629,8 +635,9 @@ Other numbers from the tour:
 **Depth + lidar version, person 1 check** (robot started at waypoint 1, ran the spin there,
 then stopped): person 1 at **(1.12, −0.94), 0.13 m** from the truth. Both boxes processed
 during the 2 s spin had depth and lidar agreeing. The disagreement branch was not exercised
-in this short run; the live test above shows the case it handles. The full tour has not been
-re-run with this version.
+in this short run; the live test above shows the case it handles. The full tour has been run
+many times with this version since - see `docs/results_speed_3x.md`,
+`docs/results_ten_people.md` and `docs/results_regression_scene.md`.
 
 **Spinning bug found and fixed on the way.** The first tour placed 0 of 71 boxes: every one
 failed its transform lookup. `rclcpp::spin_some()` takes at most one message per subscription
@@ -640,9 +647,12 @@ rarely in it. The same cause produced the stale "robot is 16.38 m / 24.12 m from
 log lines in plan steps 10 and 12. The node now runs in one persistent executor and is
 serviced with `spin_all()` (bounded to 50 ms), which drains the queues.
 
-Not tested: people other than these two, a person standing behind a low obstacle (the lidar
-would return the obstacle; the height check is the only guard), and two people within 1 m of
-each other (they would merge).
+**All three of these have since been tested.** People other than these two: the ten- and
+twelve-person scenes. A person standing behind a low obstacle: `occluded_west` at
+(−9.75, 4.50) beside the west racks, three sight lines, reported at 0.15 m. Two people within
+1 m of each other: the regression pair at 1.50 m, reported separately 1.53 m apart, because
+merging is mean-distance only and refuses once both candidates are established
+(`docs/results_regression_scene.md`).
 
 ---
 
@@ -859,4 +869,5 @@ publication, `vision_msgs` plumbing, and the detector node.
   measured 222–318 ms for `yolo26n` at `imgsz=480`).
 * **Back-projection** — at the observation step, using the latest `CameraInfo` and a bounded
   timestamped `map ← optical_frame` lookup; the TF buffer itself already exists here.
-* **Merging and markers** — free functions next to `search.cpp` when stage 6 starts.
+* **Merging and markers** — implemented as free functions next to the node (`add_sighting`,
+  `merge_candidates`, `publish_markers`).

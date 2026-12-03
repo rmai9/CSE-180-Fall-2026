@@ -4,6 +4,11 @@ One full tour of the `tb4_warehouse` default world with the 104 map-derived view
 (`c0fcca3`) and the `MarkerArray` publisher (`605257e`), in the course container
 (`ghcr.io/ucmercedrobotics/mrtp`, ROS Jazzy, aarch64, CPU only).
 
+> **Status: baseline record.** This is the two-person run that exposed the duplicate reports.
+> The merge rule it criticises has been replaced twice since (see
+> `results_regression_scene.md` for the rule that ships, where the same two people are
+> reported once each). It is kept for the failure analysis, not as current behaviour.
+
 ## Setup
 
 ```bash
@@ -59,11 +64,11 @@ several clusters, each seeded by a sighting that was more than 0.6 m from the ex
 means, and once two means are 0.6 m or more apart they both keep absorbing sightings and can
 never merge. Candidates 1 and 2 are 0.28 m apart in the final output and still not merged.
 
-This is a false-positive generator, and the grading counts false positives. Proposed fix:
-after inserting a sighting, merge any pair of candidates whose means are within M
-(keep a sighting total per candidate so the merged estimate stays a weighted mean). The
-"merged" rows above are what that change would have produced — computed offline from this
-run's log, not from a modified build.
+This is a false-positive generator, and the grading counts false positives. The fix that
+shipped does two things: association uses a gate that grows with a candidate's support, and
+two candidates merge when their means are within M **and** at most one of them is already
+established. The "merged" rows above were computed offline from this run's log, before that
+change existed; the rule as shipped is in `results_regression_scene.md`.
 
 The same mechanism is the reason persons 2, 4 and 7 exist at all: 2 has 2 sightings, 4 has
 8, 7 has 4, all inside the same 1.5 m as the real person.
@@ -71,7 +76,8 @@ The same mechanism is the reason persons 2, 4 and 7 exist at all: 2 has 2 sighti
 ## Failure 2 — waypoint 94 hit its deadline
 
 `Waypoint 94/104 failed (deadline expired)`. The deadline is
-`30 s + 3 × straight-line distance / 0.25 m/s`, clamped to 120–600 s. One goal in 104 was
+`30 s + 3 × straight-line distance / 0.25 m/s` (the tour speed then; `CRUISE_SPEED` is
+0.75 m/s today), clamped to 120–600 s. One goal in 104 was
 cancelled by it and the search continued, as designed. The waypoint was skipped, so the
 floor it covered was seen only from its neighbours — the 98 % coverage figure assumes every
 waypoint is reached.

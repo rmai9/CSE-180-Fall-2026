@@ -5,6 +5,11 @@ The assignment's checking step asks for more people than the two in the default 
 including one partly hidden behind a shelf. Also place one person in an area your waypoints
 cover poorly." This is that world: **ten people**, two from `warehouse.sdf` and eight added.
 
+> **Status: superseded by the twelve-person scene.** `scripts/people.csv` has since been
+> scrambled — ten spawned people in different areas, including a pair standing 1.50 m apart —
+> and the current scene, with its results, is in `results_regression_scene.md`. The coordinates
+> below are the record of this first validation, not the current scene.
+
 ## The people
 
 | # | Name | Map position | Model | Why it is here |
@@ -54,7 +59,7 @@ of its quotes, and every create fails with `Unable to create request of type
 
 ```bash
 ros2 launch gazeboenvs tb4_warehouse.launch.py headless:=True
-python3 scripts/spawn_people.py          # 8/8 created
+python3 scripts/spawn_people.py          # 10/10 created (8 at the time of this run)
 scripts/tune_nav2_runtime.sh             # lifecycle bond timeout 4 -> 10 s
 ros2 launch search search.launch.py publish_debug_image:=false
 ```

@@ -7,6 +7,10 @@ asks for a separate `detector` package only when the detector is written in Pyth
 
 Facts this plan relies on are in the main [README](../README.md), sections C and D.
 
+> **Status: the plan as written, not a description of the shipped code.** Where the
+> implementation diverged — the association and merge rules went through three revisions —
+> the record is `results_regression_scene.md`.
+
 **Final layout of the package:**
 
 ```

@@ -50,6 +50,19 @@ They were written for the container session (paths `/tmp/...`, ROS Jazzy image
 | `lidar_vs_depth.py` | Teleports to test poses and compares, per person box, the lidar distance (scan points projected into the box's columns, nearest cluster) and the depth-image distance with Gazebo truth. Map positions use the Gazebo robot pose, so AMCL is not involved. The edge-case poses were run from a copy with a different `POSES` list. | README D.9, the choice of lidar. |
 | `lidar_vs_depth.csv` | Per-box output of both runs (11 poses). | README D.9 table. |
 
+## Placement and validation scripts
+
+Added while designing and scoring the test scenes. They read `src/search.cpp` and the
+occupancy map directly; none needs ROS running.
+
+| File | What it does |
+|---|---|
+| `coverage_plan.py` | Derives the 104 viewpoints (reachable free cells, 2–6 m viewing band, 71.6° FOV, line of sight) and writes `coverage_plan.png`. Reports 98.0 % of 1074.6 m² covered. |
+| `people_coverage.py <csv>` | For each person in `people.csv`, counts viewpoints with a clear in-band sight line and names the nearest one. |
+| `pick_occluded_spot.py x0 x1 y0 y1` | Scans a region for spots with two or three sight lines beside shelving — the occluded case needs two usable views, not one. |
+| `spot_scan.py x0 x1 y0 y1 min_views` | Lists well-covered open spots; used to place the 1.5 m regression pair where weak coverage could not mask a fusion. |
+| `check_people.py <log> [csv]` | Scores a run against truth (`people.csv` plus the two original people), pairing each report with the nearest unclaimed truth position so a miss and a duplicate are reported separately. |
+
 ## Not preserved
 
 * The weights (`*.pt`, 5–20 MB each) — deliberately not committed; they are downloadable
