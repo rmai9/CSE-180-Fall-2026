@@ -3,14 +3,20 @@
 Package that will make the TurtleBot4 search the warehouse map for people, report where
 they are, and drive back home.
 
-**Status: full tour with perception.** `discover` (YOLOv8n ONNX) and `search` run
-together: 104 viewpoints derived from the occupancy map, a full turn at each, depth-primary
-person localisation with a lidar cross-check, 0.6 m merging, a live `MarkerArray` on
-`/people_markers`, and a return to the home pose. The default-world run is recorded in
-[`docs/results_default_world.md`](docs/results_default_world.md): both people localised to
-0.19 m, but each is still reported as two to four candidates — that file gives the cause
-and the proposed fix. This README remains the development record: verified environment
-facts, runtime interfaces, and the detector experiments the plan is based on.
+**Status: full tour with perception, validated against twelve people.** `discover`
+(YOLOv8n ONNX) and `search` run together: 104 viewpoints derived from the occupancy map, a
+full turn at each, depth-primary person localisation with a lidar cross-check, merging (a
+sighting joins a candidate whose gate it falls inside, and two candidates merge only when
+their means are within 0.6 m), a live `MarkerArray` on `/people_markers`, and a return to
+the home pose. Run records: [`docs/results_default_world.md`](docs/results_default_world.md)
+(the two original people), [`docs/results_ten_people.md`](docs/results_ten_people.md) (ten
+people, 10/10 within 0.22 m) and
+[`docs/results_regression_scene.md`](docs/results_regression_scene.md) (twelve people
+including a pair standing 1.50 m apart, 12/12 within 0.19 m, no duplicates). The speed work
+that took the tour from 37:43 at 0.5 m/s to 23:17 at 1.5 m/s (23:44 with twelve people) is in
+[`docs/results_speed_3x.md`](docs/results_speed_3x.md). This README remains the development
+record: verified environment facts, runtime interfaces, and the detector experiments the
+plan is based on.
 
 ---
 
@@ -28,19 +34,22 @@ facts, runtime interfaces, and the detector experiments the plan is based on.
 4. calls `SetInitialPose(home)` and then `WaitUntilNav2Active()`;
 5. runs the state machine `SEND_GOAL → WAIT_GOAL → SEND_SPIN → WAIT_SPIN →` (next waypoint,
    or) `SEND_HOME → WAIT_HOME → DONE`, one Nav2 goal per transition;
-6. gives every goal a deadline, `30 s + 3 × distance / 0.25 m/s` clamped to 120–600 s, and
+6. gives every goal a deadline, `30 s + 3 × distance / 0.75 m/s` (`CRUISE_SPEED`, the tour
+   speed) clamped to 120–600 s, and
    cancels it with `CancelTask()` on expiry, reporting `deadline expired` separately from
    `aborted by Nav2`, `canceled` and an unknown result code;
 7. while it waits, places every person box from `discover` (`/detections`) in the map. The
    **depth image** is the distance source, as the assignment specifies, and is cross-checked
    against the **lidar**, which is used whenever the two disagree by more than 0.5 m.
-   Sightings within M = 0.6 m are merged, and a candidate counts as a person after 2
-   sightings (D.9);
+   A sighting joins the nearest candidate whose gate it falls inside (0.6 m for a new
+   candidate, growing to 1.2 m once it has 8 sightings), two candidates merge when their
+   means are within M = 0.6 m, and a candidate counts as a person after 2 sightings (D.9);
 8. logs a summary line, the people found with their map positions, and exits.
 
 `launch/search.launch.py` starts `discover` and `search` together.
 
-The waypoints are a two-entry table in the map frame (`WAYPOINTS` in `search.cpp`); the home
+The waypoints are a 104-entry table of map-frame viewpoints (`WAYPOINTS` in `search.cpp`,
+derived from the occupancy map by `docs/experiments/coverage_plan.py`); the home
 pose is wherever the robot was when the node started. A failed waypoint is counted and the
 search continues with the next one; a failed return home is reported as such.
 
@@ -72,8 +81,12 @@ hand-picked viewpoints.
 
 ### What remains unimplemented
 
-`MarkerArray` output; map-derived viewpoints (reachability, 71.6° field of view, overlapping views); a
-parameter- or file-driven waypoint list; observing while the robot is moving.
+Nothing on the assignment's deliverable list: the `MarkerArray` is published on
+`/people_markers`, the viewpoints come from the map (reachability, 71.6° field of view,
+overlapping views), merging is candidate-to-candidate, and detections are processed while
+the robot drives as well as while it spins. Still open: the two-page submission report; a
+parameter- or file-driven waypoint list (the table is compiled in); and the tuning scripts
+below have to be re-run after the container is recreated.
 
 ---
 
@@ -650,7 +663,8 @@ a driving robot; and re-measuring any of this on the final integrated system.
   covers a result that never arrives.
 * **Distances are straight-line and paths here are up to three times longer.** 16.2 m straight
   needed ~48 m of driving (run 2); the original `distance / 0.15 m/s` formula therefore
-  cancelled a goal 3.7 m from arriving. The formula is now `30 s + 3 × distance / 0.25 m/s`,
+  cancelled a goal 3.7 m from arriving. The formula is now
+  `30 s + 3 × distance / 0.75 m/s` (it was 0.25 m/s when this run was made),
   and run 3's legs finished at 18 %, 63 % and 40 % of their deadlines. Those margins are one
   run each, not a distribution.
 * **Run 1 proves nothing about the map, localisation quality or Nav2 tuning** beyond "supply

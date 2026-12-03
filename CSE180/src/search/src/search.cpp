@@ -1,11 +1,12 @@
 // search -- final project: find the people in the warehouse map and report them.
 //
-// The robot drives a short list of map-frame viewpoints, turns once at each of
-// them, and drives back to the pose it saved at startup. While it does, every
-// person box from the discover node (/detections) is placed in the map using the
-// depth image for distance, cross-checked against the lidar (docs/discover_plan.md,
-// step 13), and nearby sightings are
-// merged into person candidates. Markers arrive in a later stage.
+// The robot drives a tour of map-derived viewpoints (WAYPOINTS, from the occupancy
+// map), turns a full circle at each of them, and drives back to the pose it saved at
+// startup. While it does, every person box from the discover node (/detections) is
+// placed in the map using the depth image for distance, cross-checked against the
+// lidar (docs/discover_plan.md, step 13), merged into person candidates, published
+// live on /people_markers as a MarkerArray, and printed as a final list with each
+// person's sighting count before the node returns home.
 //
 // Shape: one node named "search" created in main(), plus the course Navigator
 // created in main() and handed by reference to the free functions below. That is

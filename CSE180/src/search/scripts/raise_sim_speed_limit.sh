@@ -11,7 +11,8 @@
 # patches it in place and keeps a .orig backup. Re-run it after recreating the
 # container. The matching Nav2-side changes are in the repo:
 #   MRTP/src/gazeboenvs/params/nav2_params_wh_tb4.yaml
-#     FollowPath.vx_max 0.5 -> 1.5, vx_min -0.35 -> -1.05, vy_max 0.5 -> 1.5
+#     FollowPath replaced by Regulated Pure Pursuit at desired_linear_vel 1.5, because MPPI
+#     kept commanding ~0.51 m/s in the aisles even with vx_max raised
 #     velocity_smoother max_velocity [0.5,0,2.0] -> [1.5,0,2.0]
 #     collision_monitor FootprintApproach time_before_collision 1.2 -> 0.4 s
 #     (the approach zone caps speed at clearance / that time, which held the robot
