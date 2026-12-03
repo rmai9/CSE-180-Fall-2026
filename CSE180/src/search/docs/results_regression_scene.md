@@ -53,39 +53,63 @@ two, not be excused by weak coverage. Both were confirmed against Gazebo at exac
 
 ## Result
 
+Two independent runs of the scene, both with the strict merge rule. Run B is the one
+whose numbers are quoted in the tables below, because it is also the run with the
+corrected box counters.
+
 | Person | Reported | Error |
 |---|---|---|
-| east_mid | (12.48, 8.03) | 0.04 m |
-| north_aisle | (−6.05, 8.02) | 0.05 m |
-| **pair_b** | (7.30, −1.93) | **0.09 m** |
-| se_bay | (12.03, −17.90) | 0.10 m |
-| **pair_a** | (5.75, −1.89) | **0.11 m** |
-| occluded_west | (−9.86, 4.41) | 0.14 m |
-| corner_sw | (−7.86, −24.47) | 0.14 m |
-| Person 1 - Standing | (1.11, −0.90) | 0.15 m |
-| south_bay | (7.16, −21.96) | 0.16 m |
+| east_mid | (12.50, 8.09) | 0.09 m |
+| **pair_a** | (5.78, −1.91) | **0.09 m** |
+| se_bay | (12.04, −17.91) | 0.10 m |
+| north_aisle | (−6.10, 8.04) | 0.11 m |
+| nw_aisle | (−12.98, 18.12) | 0.12 m |
+| **pair_b** | (7.32, −1.90) | **0.12 m** |
+| occluded_west | (−9.87, 4.41) | 0.15 m |
+| Person 1 - Standing | (1.13, −0.92) | 0.15 m |
+| corner_sw | (−7.86, −24.43) | 0.16 m |
+| north_win | (2.00, 20.16) | 0.16 m |
 | Person 2 - Walking | (−12.08, 15.15) | 0.17 m |
-| nw_aisle | (−12.87, 18.11) | 0.17 m |
-| north_win | (1.98, 20.20) | 0.20 m |
+| south_bay | (7.19, −21.96) | 0.19 m |
 
-**12 / 12 people reported, all within 0.20 m, no duplicates, no phantoms.**
+**12 / 12 people reported, all within 0.19 m, no duplicates, no phantoms.**
 
-The regression is the pair: reported at (5.75, −1.89) and (7.30, −1.93), i.e. **1.55 m
+The regression is the pair: reported at (5.78, −1.91) and (7.32, −1.90), i.e. **1.54 m
 apart** — both people, at the right places, one candidate each. Under the previous
-rule the same arrangement fused them into a single report in most trials.
+rule the same arrangement fused them into a single report in most trials. Run A
+reported them at (5.75, −1.89) and (7.30, −1.93), 1.55 m apart, 0.11 m and 0.09 m:
+the two runs agree, so this is not a lucky draw.
 
 ### The tour
 
-| | Value |
-|---|---|
-| Waypoints reached | **104/104** |
-| Failed goals | **0** |
-| Spins | 104, none aborted |
-| Home | reached, 0.23 m from the saved pose |
-| Duration | **1454 s (24:14)** |
+| | Run A | Run B |
+|---|---|---|
+| Waypoints reached | 104/104 | **104/104** |
+| Failed goals | 0 | **0** |
+| Spins | 104, none aborted | 104, none aborted |
+| Home | 0.23 m from the saved pose | **0.26 m** |
+| Duration | 1454 s (24:14) | **1424 s (23:44)** |
 
-Two minutes longer than the ten-person scene: twelve people mean more detections per
+Two minutes slower than the ten-person scene: twelve people mean more detections per
 frame, and the detector is the slow part of the loop.
+
+### Box accounting (run B)
+
+The counter defect found in the audit is fixed: every box now lands in exactly one
+bucket, so the printed numbers add up.
+
+```
+Person boxes: 804 seen; placed 422 (depth+lidar agreeing 342, disagreeing (lidar
+used) 17, depth only 56, lidar only 7); dropped: 362 no range, 20 implausible
+height; 0 had no depth image or transform.
+```
+
+422 placed + 362 no range + 20 rejected + 0 missing = **804**, which is the number of
+boxes seen. Before the fix a height-rejected box was counted both in a placement
+source and in the drop count, which is why the ten-person run printed "719 placed"
+with components adding to 758 and a true placed count of 304. The breakdowns in
+`docs/results_speed_3x.md` and `docs/results_ten_people.md` predate the fix and are
+now marked as such there.
 
 ## Reproducing
 

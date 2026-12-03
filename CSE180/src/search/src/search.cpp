@@ -740,16 +740,20 @@ Projection project_detections(
       };
     tf2::Vector3 chosen;
     const char * source = "";
+    // Which source this box came from. Counted only after the height check, so a
+    // rejected box is not counted as both placed and dropped.
+    enum class Source {AGREED, DISAGREED, DEPTH_ONLY, LIDAR_ONLY};
+    Source kind = Source::AGREED;
     if (have_depth && have_lidar) {
       const double gap = std::hypot(depth_map.x() - lidar_map.x(), depth_map.y() - lidar_map.y());
       if (gap <= CROSS_CHECK_TOLERANCE) {
         chosen = depth_map;
         source = "depth (lidar agrees)";
-        ++projection_stats.agreed;
+        kind = Source::AGREED;
       } else {
         chosen = lidar_map;
         source = "lidar (depth disagrees)";
-        ++projection_stats.disagreed;
+        kind = Source::DISAGREED;
         RCLCPP_INFO(
           node->get_logger(),
           "Depth and lidar disagree by %.2f m for a box at u=%.0f (score %.2f): using the lidar "
@@ -759,11 +763,11 @@ Projection project_detections(
     } else if (have_depth) {
       chosen = depth_map;
       source = "depth only";
-      ++projection_stats.depth_only;
+      kind = Source::DEPTH_ONLY;
     } else if (have_lidar) {
       chosen = lidar_map;
       source = "lidar only";
-      ++projection_stats.lidar_only;
+      kind = Source::LIDAR_ONLY;
     } else {
       ++projection_stats.no_range;
       continue;
@@ -780,6 +784,13 @@ Projection project_detections(
         node->get_logger(), "Box at u=%.0f rejected: implied height %.2f m at %.2f m.",
         u, implied_height, range);
       continue;
+    }
+
+    switch (kind) {
+      case Source::AGREED: ++projection_stats.agreed; break;
+      case Source::DISAGREED: ++projection_stats.disagreed; break;
+      case Source::DEPTH_ONLY: ++projection_stats.depth_only; break;
+      case Source::LIDAR_ONLY: ++projection_stats.lidar_only; break;
     }
 
     RCLCPP_DEBUG(
@@ -978,13 +989,17 @@ bool wait_for_robot_pose(const rclcpp::Node::SharedPtr & node, double timeout_s)
 void report_people(const rclcpp::Node::SharedPtr & node)
 {
   const ProjectionStats & st = projection_stats;
+  // Every box lands in exactly one bucket, so the printed numbers add up:
+  // boxes with a usable image and transform = placed + no range + bad height,
+  // and the whole set of boxes seen = that plus the ones with no image or transform.
+  const std::size_t placed = st.agreed + st.disagreed + st.depth_only + st.lidar_only;
   RCLCPP_INFO(
     node->get_logger(),
-    "Person boxes: %zu; placed with depth+lidar agreeing %zu, disagreeing (lidar used) %zu, "
-    "depth only %zu, lidar only %zu; dropped: %zu no range, %zu implausible height, "
-    "%zu depth image or transform missing.",
-    st.boxes + st.no_tf, st.agreed, st.disagreed, st.depth_only, st.lidar_only,
-    st.no_range, st.bad_height, st.no_tf);
+    "Person boxes: %zu seen; placed %zu (depth+lidar agreeing %zu, disagreeing (lidar used) "
+    "%zu, depth only %zu, lidar only %zu); dropped: %zu no range, %zu implausible height; "
+    "%zu had no depth image or transform.",
+    placed + st.no_range + st.bad_height + st.no_tf, placed, st.agreed, st.disagreed,
+    st.depth_only, st.lidar_only, st.no_range, st.bad_height, st.no_tf);
   if (st.no_tf > 0 && !last_projection_tf_error.empty()) {
     RCLCPP_WARN(
       node->get_logger(), "Last transform error: %s", last_projection_tf_error.c_str());

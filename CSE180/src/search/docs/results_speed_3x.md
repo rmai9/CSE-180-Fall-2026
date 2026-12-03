@@ -53,9 +53,8 @@ after all four caps and both fixes.
 | Spins completed | 103 | **104** | — |
 | Aborted spins | 0 | **0** (36 before the fix) | fixed |
 | Home reached | 0.07 m | 0.40 m | within tolerance |
-| Person boxes placed | 197 | 116 | — |
-| Lidar override | 25 | 14 | — |
-| Boxes lost to missing TF | 0 | 0 | — |
+| Person boxes seen | 197 | 116 | — |
+| Box breakdown | not usable | not usable | recorded by the pre-fix counters, which counted a height-rejected box both as placed and as dropped. See `results_regression_scene.md` for a breakdown that adds up. |
 | **Tour duration** | 2263 s (37:43) | **1397 s (23:17)** | **−38 %** |
 | Per waypoint | 21.8 s | **13.4 s** | 1.6× |
 

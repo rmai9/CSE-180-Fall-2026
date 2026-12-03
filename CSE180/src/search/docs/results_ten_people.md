@@ -32,8 +32,8 @@ duplicate reports, no phantom reports, no misses.
 | Failed goals | **0** |
 | Spins completed | 104, none aborted |
 | Home | reached, 0.05 m from the saved pose |
-| Person boxes placed | 719 (295 depth+lidar agreeing, 9 lidar override, 28 depth only, 11 lidar only) |
-| Boxes dropped | 376 no range, 39 implausible height, 0 missing transform |
+| Person boxes seen | 719 |
+| Box breakdown | not usable from this run: the pre-fix counters counted a height-rejected box both as placed and as dropped (the quoted components add to 758, and the true placed count is 304). The fixed counters are used in `results_regression_scene.md`, where every box lands in exactly one bucket |
 | **Duration** | **1396 s (23:16)** |
 
 Same duration as the two-person world at this speed: the extra people cost detections, not
