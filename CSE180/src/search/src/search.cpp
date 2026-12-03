@@ -193,7 +193,7 @@ const double SPIN_TIMEOUT = 60.0;    // s of wall clock
 // stuck detector -- it only has to be generous. Measured in this map, the path
 // is up to three times the straight-line distance: 16.2 m straight needed ~48 m
 // of driving, because the aisles force a detour around the shelf rows.
-const double CRUISE_SPEED = 0.25;    // m/s, about half the planner's top speed
+const double CRUISE_SPEED = 0.75;    // m/s, about half the planner's top speed (1.5 in nav2_params_wh_tb4.yaml)
 const double DETOUR_FACTOR = 3.0;    // path length / straight-line distance
 const double GOAL_OVERHEAD = 30.0;   // s
 const double MIN_GOAL_TIMEOUT = 120.0;
