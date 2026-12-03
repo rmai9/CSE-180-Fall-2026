@@ -49,10 +49,14 @@ than eyeballed.
 20 viewpoints the individual placements spread over about 2 m (depth quantisation, which part
 of the body the box centres on, robot pose). Their cluster means therefore sit 1–2 m apart,
 and a mean-to-mean 0.6 m test never joins them — the case at 0.28 m merged, the case at 1.2 m
-did not. `merge_candidates()` now links two candidates when the *closest pair of their
-sightings* is within `MERGE_RADIUS`, keeping the 0.6 m criterion (two people standing metres
-apart never have touching sightings) while satellites of one person always do. The centre-aisle
-person, previously reported five times, is now one candidate with 161 sightings.
+did not. What fixed it was **association**, not merging: a sighting now joins the nearest
+candidate whose gate it falls inside, and that gate grows with support — 0.6 m for a new
+candidate, 1.2 m once it has eight sightings — so a stray placement of a well-established
+person attaches to it instead of seeding a duplicate. Two candidates are then merged only when
+their **means** are within `MERGE_RADIUS`. (An intermediate version also merged on the closest
+pair of *sightings*; that absorbed satellites but chained two people standing close together,
+so `ddd5991` replaced it. See `results_regression_scene.md`.) With this rule the centre-aisle
+person, previously reported five times, is one candidate with 161 sightings.
 
 **2. Detections at 8–10 m were placed metres from the person.** The depth error grows with
 range, so a box at 9 m lands 2–3 m behind the person but still passes the height check. Three
