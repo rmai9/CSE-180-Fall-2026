@@ -18,7 +18,7 @@ cover poorly." This is that world: **ten people**, two from `warehouse.sdf` and 
 | 7 | centre_aisle | (−1.00, 3.29) | male | open centre of the warehouse |
 | 8 | west_aisle | (−6.04, 3.80) | female | west aisle |
 | 9 | north_aisle | (−0.13, 13.61) | male | north aisle |
-| 10 | bay_east_2 | (12.80, 4.50) | female | **partly behind shelving**: exactly one clear sight line in the whole plan, at 4.2 m |
+| 10 | bay_east_2 | (13.50, 5.25) | female | **partly behind shelving**: only three of 104 viewpoints can see it |
 
 Positions were not guessed. `docs/experiments/people_coverage.py` reads the `WAYPOINTS`
 table out of `src/search.cpp` and, for each candidate position, ray-marches the occupancy map
@@ -32,14 +32,16 @@ nw_corner       nearest 1.2 m   covered by 5 viewpoint(s)
 centre_aisle    nearest 1.1 m   covered by 5 viewpoint(s)
 west_aisle      nearest 0.4 m   covered by 4 viewpoint(s)
 north_aisle     nearest 0.4 m   covered by 3 viewpoint(s)
-bay_east_2      nearest 4.2 m   covered by 1 viewpoint(s)
+bay_east_2      nearest 0.5 m   covered by 3 viewpoint(s)
 ```
 
-`bay_east_2` is the occluded case: from every other viewpoint the shelving blocks it, so it is
-seen once per tour, at 4.2 m, during one part of one spin — a real test of both the 2-sighting
-confirmation rule and the detector's range. A position behind the east racks at
-(13.70, −15.00) was rejected precisely because nothing sees it (no line of sight from any of
-the 104 viewpoints), which would test nothing but the miss.
+`bay_east_2` is the occluded case: from 101 of the 104 viewpoints the shelving blocks it. It was
+first placed at (12.80, 4.50), where exactly one viewpoint had a clear line of sight, at 4.2 m —
+and there the depth and lidar never got a return on the person, so it was never detected once,
+let alone twice. An occluded placement needs *two* usable sight lines to be a fair test of the
+detector, so it moved 0.9 m against the east racks to (13.50, 5.25), where three viewpoints see
+it at 0.5–5 m. A position behind the east racks at (13.70, −15.00) was rejected outright because
+nothing sees it at all, which would test nothing but the miss.
 
 ## How they are added
 
@@ -70,7 +72,7 @@ nw_corner           -> [-12.520000 22.580000 0.010000]
 centre_aisle        -> [-1.000000 3.290000 0.010000]
 west_aisle          -> [-6.040000 3.800000 0.010000]
 north_aisle         -> [-0.130000 13.610000 0.010000]
-bay_east_2          -> [12.800000 4.500000 0.010000]
+bay_east_2          -> [13.500000 5.250000 0.010000]
 ```
 
 `gz model --list` does not show run-time created entities (it reports the SDF tree), so the

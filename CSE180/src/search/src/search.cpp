@@ -24,6 +24,7 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <utility>
 #include <unistd.h>
 
 #include <rclcpp/rclcpp.hpp>
@@ -268,7 +269,11 @@ const double DEPTH_BOX_WIDTH = 0.50;       // central fraction of the box used f
 const double DEPTH_BOX_HEIGHT = 0.30;
 const double CROSS_CHECK_TOLERANCE = 0.5;  // m between the depth and lidar map points
 const double CLUSTER_DEPTH = 0.30;         // m behind the nearest return that still counts
-const double MAX_PERSON_RANGE = 10.0;      // m; detection range measured up to 9.5 m (step 11)
+const double MAX_PERSON_RANGE = 6.0;       // m; the plan's reliable 2-6 m band.
+// Beyond it the detector still fires (measured up to 9.5 m in step 11) but a 0.3-1 m
+// depth error at that range puts the box metres from the person: the ten-person run
+// produced three phantom candidates 2.5-3.6 m away from the centre-aisle person, each
+// with 2-5 sightings, exactly this failure. Drop the box rather than place it.
 // Implied height = box height * range / fy. Step 12: real people 1.27-1.83 m, chairs ~1.0 m.
 const double MIN_PERSON_HEIGHT = 1.2;      // m, only checked when the box is not cut off
 const double MAX_PERSON_HEIGHT = 2.2;      // m
@@ -287,6 +292,10 @@ struct PersonCandidate
   double sum_y = 0.0;
   int sightings = 0;
   float best_score = 0.0f;
+  // Recent sighting positions, so candidates of the same person can be recognised
+  // by their nearest individual sightings rather than by their means (see
+  // merge_candidates()).
+  std::vector<std::pair<double, double>> pts;
   double x() const {return sum_x / sightings;}
   double y() const {return sum_y / sightings;}
 };
@@ -431,6 +440,10 @@ void add_sighting(const rclcpp::Node::SharedPtr & node, double x, double y, floa
   nearest->sum_y += y;
   nearest->sightings += 1;
   nearest->best_score = std::max(nearest->best_score, score);
+  nearest->pts.emplace_back(x, y);
+  if (nearest->pts.size() > 80) {
+    nearest->pts.erase(nearest->pts.begin());
+  }
 
   if (nearest->sightings == CONFIRM_SIGHTINGS) {
     RCLCPP_INFO(
@@ -457,10 +470,25 @@ void merge_candidates(const rclcpp::Node::SharedPtr & node)
     merged = false;
     for (std::size_t i = 0; i < candidates.size() && !merged; ++i) {
       for (std::size_t j = i + 1; j < candidates.size(); ++j) {
-        const double gap = std::hypot(
+        const double means_gap = std::hypot(
           candidates[i].x() - candidates[j].x(),
           candidates[i].y() - candidates[j].y());
-        if (gap > MERGE_RADIUS) {
+
+        // A person's own sightings scatter by up to about a metre (depth, which
+        // point of the body the box centres on, robot pose), so the means of two
+        // clusters that are the same person can sit 1-2 m apart and a mean-to-mean
+        // test never joins them. Linking on the closest pair of sightings instead
+        // keeps the 0.6 m criterion meaningful: two people standing metres apart
+        // never have touching sightings, while the satellites of one person always
+        // do. Reported in the log as the sighting gap, with the mean gap for context.
+        double gap = std::numeric_limits<double>::infinity();
+        for (const auto & p : candidates[i].pts) {
+          for (const auto & q : candidates[j].pts) {
+            gap = std::min(gap, std::hypot(p.first - q.first, p.second - q.second));
+          }
+        }
+
+        if (gap > MERGE_RADIUS && means_gap > MERGE_RADIUS) {
           continue;
         }
 
@@ -469,11 +497,18 @@ void merge_candidates(const rclcpp::Node::SharedPtr & node)
         candidates[i].sightings += candidates[j].sightings;
         candidates[i].best_score =
           std::max(candidates[i].best_score, candidates[j].best_score);
+        for (const auto & p : candidates[j].pts) {
+          candidates[i].pts.push_back(p);
+        }
+        while (candidates[i].pts.size() > 80) {
+          candidates[i].pts.erase(candidates[i].pts.begin());
+        }
 
         RCLCPP_INFO(
           node->get_logger(),
-          "Merged two candidates %.2f m apart -> map x=%.2f y=%.2f, %d sightings.",
-          gap, candidates[i].x(), candidates[i].y(), candidates[i].sightings);
+          "Merged two candidates (sightings %.2f m apart, means %.2f m) -> "
+          "map x=%.2f y=%.2f, %d sightings.",
+          gap, means_gap, candidates[i].x(), candidates[i].y(), candidates[i].sightings);
 
         candidates.erase(candidates.begin() + j);
         merged = true;

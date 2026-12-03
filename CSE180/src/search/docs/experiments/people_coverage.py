@@ -43,12 +43,18 @@ def los(x0, y0, x1, y1, stop_short=0.35):
     return True
 
 
-def main():
-    csv_path = sys.argv[1] if len(sys.argv) > 1 else '../../scripts/people.csv'
-    text = pathlib.Path(CPP).read_text()
+def waypoints(cpp_path=CPP):
+    """The plan's viewpoints, read out of the WAYPOINTS table in search.cpp."""
+    text = pathlib.Path(cpp_path).read_text()
     table = text[text.index('const MapWaypoint WAYPOINTS[]'):]
     table = table[:table.index('};')]
-    wps = [(float(a), float(b)) for a, b in re.findall(r'\{\s*(-?\d+\.\d+),\s*(-?\d+\.\d+),', table)]
+    return [(float(a), float(b))
+            for a, b in re.findall(r'\{\s*(-?\d+\.\d+),\s*(-?\d+\.\d+),', table)]
+
+
+def main():
+    csv_path = sys.argv[1] if len(sys.argv) > 1 else '../../scripts/people.csv'
+    wps = waypoints()
     print('%d viewpoints in the plan' % len(wps))
 
     print('%-22s %8s %8s  %s' % ('person', 'nearest', 'LOS-m', 'assessment'))
