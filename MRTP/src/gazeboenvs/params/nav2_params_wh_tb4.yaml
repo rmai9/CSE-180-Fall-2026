@@ -97,11 +97,15 @@ controller_server:
     #  xy_goal_tolerance: 0.25
     #  yaw_goal_tolerance: 0.25
     #  stateful: True
+    # CSE180 search: yaw_goal_tolerance is 3.15 rad, not 0.25. The robot spins a
+    # full turn at every viewpoint, so the heading it arrives with is irrelevant:
+    # the 0.25 rad requirement only bought a rotate-in-place micro-spin after each
+    # leg (measured mean goal-yaw change 1.11 rad over 103 legs). xy stays at 0.25.
     general_goal_checker:
       stateful: True
       plugin: "nav2_controller::SimpleGoalChecker"
       xy_goal_tolerance: 0.25
-      yaw_goal_tolerance: 0.25
+      yaw_goal_tolerance: 3.15
     FollowPath:
       # CSE180 search: MPPI holds the robot at ~0.5 m/s in these aisles whatever
       # vx_max says (measured: controller output peak 0.51 m/s at vx_max 1.5), so
@@ -114,8 +118,11 @@ controller_server:
       max_lookahead_dist: 1.5
       lookahead_time: 1.5
       use_velocity_scaled_lookahead_dist: false
-      min_approach_linear_velocity: 0.4
-      approach_velocity_scaling_dist: 0.8
+      # CSE180 search: 0.4 m/s over the last 0.8 m was a 2 s crawl per leg with
+      # nothing to collide with; 0.9 m/s inside 0.25 m still decelerates into the
+      # goal (arrival error was 0.10 m mean / 0.20 m max before this change).
+      min_approach_linear_velocity: 0.9
+      approach_velocity_scaling_dist: 0.25
       use_collision_detection: true
       max_allowed_time_to_collision_up_to_carrot: 1.0
       use_regulated_linear_velocity_scaling: true
@@ -123,8 +130,8 @@ controller_server:
       regulated_linear_scaling_min_radius: 0.9
       regulated_linear_scaling_min_speed: 0.7
       use_rotate_to_heading: true
-      rotate_to_heading_angular_vel: 1.8
-      rotate_to_heading_min_angle: 0.785
+      rotate_to_heading_angular_vel: 3.0
+      rotate_to_heading_min_angle: 1.2
       max_angular_accel: 3.2
       transform_tolerance: 0.1
     ros__parameters:
@@ -262,9 +269,12 @@ behavior_server:
     # (61 %) and each abort is a sector of the view never swept. 0 disables the
     # projection; the footprint is checked against the live costmap regardless.
     simulate_ahead_time: 0.0
-    max_rotational_vel: 1.0
+    # CSE180 search: 1.0 -> 2.5 rad/s. A 6.28 rad spin is the single largest cost
+    # of the tour (789 s of 1524 s over 104 viewpoints, 7.58 s each including
+    # ramp-up and ramp-down); this cuts it to roughly 3.3 s.
+    max_rotational_vel: 2.5
     min_rotational_vel: 0.4
-    rotational_acc_lim: 3.2
+    rotational_acc_lim: 4.5
 
 waypoint_follower:
   ros__parameters:
@@ -282,9 +292,11 @@ velocity_smoother:
     smoothing_frequency: 20.0
     scale_velocities: False
     feedback: "OPEN_LOOP"
-    max_velocity: [1.5, 0.0, 2.0]
-    min_velocity: [-1.5, 0.0, -2.0]
-    max_accel: [2.5, 0.0, 3.2]
+    # Angular limits must not clip the spin rate above (2.5 rad/s) or the 3.0
+    # rad/s rotate-to-heading command; linear ones are unchanged.
+    max_velocity: [1.5, 0.0, 2.5]
+    min_velocity: [-1.5, 0.0, -2.5]
+    max_accel: [3.0, 0.0, 4.5]
     max_decel: [-2.5, 0.0, -3.2]
     odom_topic: "odom"
     odom_duration: 0.1

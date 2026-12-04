@@ -25,7 +25,7 @@ def generate_launch_description():
     # Detector settings passed through to discover (defaults match the node's).
     detector_args = [
         ('conf_threshold', '0.5', 'minimum person score kept by the detector'),
-        ('max_rate_hz', '2.0', 'maximum detection rate, in frames per second of image time'),
+        ('max_rate_hz', '3.0', 'maximum detection rate, in frames per second of image time'),
         ('num_threads', '2', 'ONNX Runtime intra-op threads'),
         ('publish_debug_image', 'true', 'publish /detections/image with the boxes drawn'),
     ]
