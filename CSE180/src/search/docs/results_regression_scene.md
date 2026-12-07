@@ -123,6 +123,66 @@ with components adding to 758 and a true placed count of 304. The breakdowns in
 `docs/results_speed_3x.md` and `docs/results_ten_people.md` predate the fix and are
 now marked as such there.
 
+## The same scene at the faster tour (2026-12-04)
+
+The tour is 13:44 now instead of 23:54 (`results_speed_3x.md`), and the first run at that
+speed reported **15 people for 12**: a duplicate of Person 1 and one of Person 2, whose
+means sat 0.60 m and 0.72 m apart from the real one, plus a phantom 4.1 m west of
+Person 2. Run C above, at the old speed, reported 12 with no merges at all.
+
+### It was not the detector rate, and not the viewpoint order
+
+* **Not the rate.** `max_rate_hz` went 2 → 3, but the tour's sightings did not rise: pair_a
+  52 and pair_b 49 against run C's 55 and 60. The faster spin absorbs the extra frames - a
+  3.9 s revolution at 3 Hz holds about as many as a 6.3 s one at 2 Hz, 35-43° apart instead
+  of 26-29° - so the detector never got more looks at a person, only differently spaced ones.
+* **Not the order.** The first viewpoint that can see each person is the same distance away
+  in both orders - Person 1 5.64 m (old) → 5.52 m (new), Person 2 5.19 m in both - and the
+  person whose first look moved most (north_aisle, 3.81 → 5.38 m) produced no duplicate.
+
+### What it was
+
+Both duplicates are displaced **tangentially** - at right angles to the camera ray, by a
+constant *angle* rather than a constant distance: 8.9° at 5.5 m (Person 1, 0.85 m) and 10.6°
+at 3.6 m (Person 2, 0.72 m). A range error moves a placement along the ray; a constant angle
+means the robot's *pose* was off by ~10° where those boxes were placed. The same defect at
+full size ends a run: two tours at this spin rate lost AMCL by 18 m and 20.8 m
+(`results_speed_3x.md`). At 1.0 rad/s the same pose error is 0.3-0.4 m, inside the
+association gate - which is why run C never seeded a second candidate.
+
+So the fix leaves the detector and the order alone and makes identity a question of
+*evidence* rather than of distance:
+
+| Rule | Value | What it settles |
+|---|---|---|
+| Association gate | 0.6 m + 0.075·min(n, 8) | a stray joins the person already found (unchanged) |
+| Structural guard | ≥3 sightings **and** ≥2 viewpoints | two candidates that each stand for a person are never fused |
+| Same spot | 0.8 m | a split whose halves drift back within 0.8 m is one person, however well supported |
+| Never in one image | ≤2.0 m and no shared frame | a wider split: one person is one box per image, so two candidates that never shared an image are one person, while the regression pair 1.5 m apart are boxes in the same image and stay apart |
+| Corroboration | a second viewpoint ≥1.0 m away | a pile of boxes from a single spin is that viewpoint's misplacement, not a person |
+| Near range | ≥2.0 m | nearer than the plan's band a person overflows its box: the walking actor's box centre sits on a shoulder and lands up to 1.8 m to the side |
+
+Distance alone cannot do this job: at 6-7 m one person's placements scatter by up to 1.2 m in
+bearing, more than half the 1.5 m that has to keep pair_a and pair_b apart. The last two rules
+are visible in the log as `New candidate %d ... (%.1f m away)`, `ignored candidate ... (one
+viewpoint only)` and `Merged person ... (never in the same image)`.
+
+### Result
+
+One run of the scene at the faster tour, with the rules above:
+
+* **12 / 12 reported**, worst error **0.32 m**, no duplicates, no phantoms, no ignored
+  candidates.
+* 103/104 waypoints reached (one goal aborted), 103 spins, home reached, **824 s (13:44)**.
+* Boxes: 654 seen; placed 317 (259 depth+lidar agreeing, 6 lidar used, 45 depth only, 7 lidar
+  only); dropped 290 no range, **42 too close**, 5 implausible height, 0 no transform -
+  317 + 290 + 42 + 5 + 0 = 654.
+
+The run immediately before it reported **13**, and the pair rules are why: the extra sat
+1.72 m from Person 2, outside the 2.0 m fence that has to protect pair_a and pair_b, and it
+was seeded by boxes taken at 1.6-2.0 m range, where the walking actor overflows its box. The
+new candidate log line is what identified it, and the near-range rule is what removes it.
+
 ## Reproducing
 
 ```bash

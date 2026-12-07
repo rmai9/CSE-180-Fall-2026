@@ -323,11 +323,17 @@ Add the live path to `discover.cpp`:
 | `model_path` | `<share/search>/models/yolov8n_480.onnx` (from `ament_index_cpp`) |
 | `conf_threshold` | 0.5 |
 | `nms_iou` | 0.5 |
-| `max_rate_hz` | 2.0 |
+| `max_rate_hz` | 3.0 |
 | `num_threads` | 2 |
 | `image_topic` | `/rgbd_camera/image` |
 | `publish_debug_image` | true |
 | `test_image` | empty (normal operation) |
+
+`max_rate_hz` was 2.0 while the tour spun at 1.0 rad/s. The tour now spins at 2.5 rad/s
+(`results_speed_3x.md`), where 2 Hz samples every 71.6° — exactly the camera's horizontal
+field of view, so a bearing is either just covered or missed — and 3 Hz samples every 35°,
+which keeps the overlap the plan assumes. The node does not reach 3 Hz on the lab machine
+(2.8–3.1 frames/s, 245–290 ms per frame), so the limit is the inference, not the timer.
 
 **Check:** with the robot at the step 2 pose:
 `ros2 run search discover --ros-args -p use_sim_time:=true`, then
@@ -438,7 +444,9 @@ Run Gazebo, Nav2, `discover` and `search` together through one full waypoint tou
 **Check:** Nav2 reaches every goal with no controller-rate warnings in the log. If it
 doesn't, lower `max_rate_hz` to 1 and re-test.
 
-**Result: pass, `max_rate_hz` stays at 2.0.** One full tour (`ros2 launch search
+**Result: pass, `max_rate_hz` stays at 2.0 at the time of this measurement** (the default
+is 3.0 now that the tour spins at 2.5 rad/s; see the parameter table above). One full tour
+(`ros2 launch search
 search.launch.py`, defaults), 308 s recorded. A throwaway recorder logged every `/rosout`
 message at WARN or above plus each `/cmd_vel_nav` message, and `top` sampled CPU every 5 s.
 

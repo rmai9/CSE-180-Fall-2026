@@ -18,9 +18,10 @@ one alone was enough to keep the speed at 0.5 m/s.
 `search.cpp`'s `CRUISE_SPEED` (used only to size goal deadlines) moved 0.25 → 0.75 m/s to
 match.
 
-**Angular speed was deliberately not scaled.** Spinning at 3× would give about 4 frames per
-revolution at 2 Hz detection against a 71.6° field of view, i.e. gaps where a person is never
-imaged. A full turn still takes ~6.3 s at `max_rotational_vel: 1.0`.
+**Angular speed was deliberately not scaled in this change.** Spinning at 3× would have given
+about 4 frames per revolution at 2 Hz detection against a 71.6° field of view, i.e. gaps where
+a person is never imaged. A full turn still took ~6.3 s at `max_rotational_vel: 1.0`, which is
+the subject of the spin work below.
 
 ## Two problems the faster robot exposed, and the fixes
 
@@ -60,13 +61,57 @@ after all four caps and both fixes.
 
 ## Why the tour is only 38 % shorter, not 3×
 
-Only the driving part got faster. Each waypoint also costs a mandatory ~6.3 s full turn plus
-2–4 s of Nav2 goal handling, and those did not change: 104 × 6.3 s ≈ 11 min of the 23 min is
-spinning. Driving dropped from ~25 min to ~8 min.
+Only the driving part got faster. Each waypoint also cost a mandatory ~6.3 s full turn plus
+2–4 s of Nav2 goal handling, and that change did not touch them: 104 × 6.3 s ≈ 11 min of the
+23 min is spinning. Driving dropped from ~25 min to ~8 min. The spin is the next section.
 
-If more is needed, the remaining lever is the spin (halving it to 3.2 s would save ~5 min but
-leaves ~6 frames per revolution at 2 Hz). Raising the detector rate is the other option, at
-proportional CPU cost — and CPU is what tripped the bond timeout.
+The remaining lever was the spin (halving it to 3.2 s would save ~5 min but leaves ~6 frames
+per revolution at 2 Hz). Raising the detector rate is the other option, at proportional CPU
+cost — and CPU is what tripped the bond timeout. Both were taken; see the next section.
+
+## The spin and the approach: 23:54 becomes 13:44
+
+The tour above is dominated by what does *not* scale with `vx_max`: a full turn at every
+waypoint (7.58 s at `max_rotational_vel: 1.0`) and a fixed ~3 s per goal spent crawling the
+last 0.8 m at 0.4 m/s. Raised in `MRTP/src/gazeboenvs/params/nav2_params_wh_tb4.yaml`:
+
+| Parameter | Before | After | Why |
+|---|---|---|---|
+| `FollowPath.max_rotational_vel` | 1.0 | 2.5 | the spin is 7.58 s of every 13.4 s waypoint |
+| `FollowPath.rotational_acc_lim` | 3.2 | 4.5 | reaches 2.5 rad/s in half a second |
+| `velocity_smoother.max_velocity` (z) | 2.0 | 2.5 | would have clipped the spin |
+| `velocity_smoother.max_accel` | 3.2 | 4.5 | same |
+| `general_goal_checker.yaw_goal_tolerance` | 0.25 | 3.15 | the robot spins a full turn on arrival anyway, so the 0.25 rad requirement only bought a micro-spin before it |
+| `FollowPath.min_approach_linear_velocity` | 0.4 | 0.9 | the last 0.8 m no longer crawls |
+| `FollowPath.approach_velocity_scaling_dist` | 0.8 | 0.25 | same |
+| `FollowPath.rotate_to_heading_angular_vel` | 1.8 | 3.0 | |
+| `FollowPath.rotate_to_heading_min_angle` | 0.785 | 1.2 | |
+
+`discover`'s `max_rate_hz` went 2.0 → 3.0 for the same reason: at 2.5 rad/s, 2 Hz samples
+every 71.6°, exactly the frame width. The viewpoint order was re-derived as well, with 2-opt
+on free-space path length instead of the cord (`docs/experiments/order_tour.py`): 428.6 m →
+336.1 m, because a straight line between two viewpoints can cross a shelf row.
+
+One run of the 12-person scene with all of it (2026-12-04; 103 of 104 waypoints reached, one
+goal aborted):
+
+| | run D (before) | this run |
+|---|---|---|
+| Spins | 789 s, 7.58 s each | 406 s, 3.94 s each |
+| Driving | 681 s, 6.55 s per leg | 400 s, 3.88 s per leg |
+| Home | — | 1.2 s |
+| **Tour** | **1434 s (23:54)** | **824 s (13:44)** |
+| People | 12/12 | **12/12, worst 0.32 m** |
+
+Spin and drive are now of equal size, so neither dominates: the remaining ~4 s per waypoint is
+Nav2 goal handling. The detection side of this run is in `results_regression_scene.md`.
+
+**2.5 rad/s is where localization starts to fail.** Two tour runs at this rate lost the AMCL
+pose mid-tour - at waypoint 61 and at waypoint 70, with the robot believing itself 18 m and
+20.8 m away from where Gazebo had it - after which every goal was unplannable and the run had
+to be restarted. The same defect at a tenth of the size is what put two extra "people" in the
+first fast run (`results_regression_scene.md`). If repeats show it more often, the first thing
+to try is 2.0 rad/s: about 1 s more per waypoint, ~1.7 min on the tour.
 
 ## Note on placement in the repo
 

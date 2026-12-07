@@ -281,10 +281,34 @@ const double MAX_PERSON_RANGE = 6.0;       // m; the plan's reliable 2-6 m band.
 // depth error at that range puts the box metres from the person: the ten-person run
 // produced three phantom candidates 2.5-3.6 m away from the centre-aisle person, each
 // with 2-5 sightings, exactly this failure. Drop the box rather than place it.
+//
+// The near end of the same band. Closer than this a person overflows its box: the
+// regression scene's walking actor stands 1.6-2.0 m from two of its viewpoints, and
+// there the box centre sits on a shoulder or an arm instead of the body, which puts the
+// placement up to 1.8 m to the side - a second "person" that no merge rule may join,
+// because two real people may stand 1.5 m apart (results_regression_scene.md). The
+// coverage plan never counts a viewing pose closer than 2.0 m, so nothing it promises
+// is lost by dropping these.
+const double MIN_PERSON_RANGE = 2.0;       // m
 // Implied height = box height * range / fy. Step 12: real people 1.27-1.83 m, chairs ~1.0 m.
 const double MIN_PERSON_HEIGHT = 1.2;      // m, only checked when the box is not cut off
 const double MAX_PERSON_HEIGHT = 2.2;      // m
 const double MERGE_RADIUS = 0.6;           // m between sightings of the same person (M)
+// One person, two candidates. Nobody stands this close to somebody else (the
+// closest pair in the regression scene is 1.5 m apart), so two candidates whose
+// means are this close are the same person however well each of them is supported
+// (see merge_candidates()).
+const double SAME_PERSON_RADIUS = 0.8;
+// Beyond that radius two candidates are one person only if no single image ever held
+// both: one person yields one box per image, so two candidates that were never seen
+// together are that person seen from two viewpoints whose placements disagree, while
+// two people 1.5 m apart (the regression pair) are boxes in the same image and stay
+// apart. Distance alone cannot decide this: at 6-7 m a person's placements scatter by
+// up to 1.2 m in bearing, more than half the 1.5 m that must keep two people apart.
+const double NEVER_SEEN_TOGETHER_RADIUS = 2.0;
+// m between the viewpoint that first saw a candidate and a second one. A candidate
+// only ever seen from one place is that viewpoint's misplacement, not a person.
+const double VIEWPOINT_SEPARATION = 1.0;
 // Sightings at which a candidate stands for a person rather than a seed; from then
 // on it is never merged into another candidate (see merge_candidates()).
 const int ESTABLISHED_SIGHTINGS = 3;
@@ -303,6 +327,11 @@ struct PersonCandidate
   double sum_y = 0.0;
   int sightings = 0;
   float best_score = 0.0f;
+  double view_x = 0.0;           // viewpoint the first sighting was taken from
+  double view_y = 0.0;
+  bool has_view = false;
+  bool corroborated = false;     // also seen from a viewpoint VIEWPOINT_SEPARATION away
+  std::vector<int> frames;       // ids of the images this candidate was seen in, ascending
   double x() const {return sum_x / sightings;}
   double y() const {return sum_y / sightings;}
 };
@@ -314,6 +343,7 @@ struct ProjectionStats
   std::size_t depth_only = 0;    // no usable lidar return
   std::size_t lidar_only = 0;    // no finite depth in the box
   std::size_t no_range = 0;      // neither
+  std::size_t too_close = 0;     // nearer than MIN_PERSON_RANGE
   std::size_t bad_height = 0;    // implied height not a person's
   std::size_t no_tf = 0;         // depth image or transform not available in time
 };
@@ -324,6 +354,12 @@ std::deque<Pending> pending_detections;
 sensor_msgs::msg::CameraInfo::ConstSharedPtr camera_info;
 std::vector<PersonCandidate> candidates;
 int next_candidate_id = 1;       // sources of PersonCandidate::id
+// Index into WAYPOINTS of the viewpoint being served, set by run_search() and read
+// by add_sighting(): detections are credited to the viewpoint they were taken at.
+int current_waypoint = -1;
+// Id of the detection message being placed, so a candidate remembers which images it
+// was seen in (see never_seen_together()).
+int frame_counter = 0;
 ProjectionStats projection_stats;
 std::string last_projection_tf_error;
 
@@ -440,7 +476,9 @@ double association_gate(int sightings)
 
 // Add one map-frame sighting to the nearest candidate whose gate it falls inside,
 // or start a new candidate.
-void add_sighting(const rclcpp::Node::SharedPtr & node, double x, double y, float score)
+void add_sighting(
+  const rclcpp::Node::SharedPtr & node, double x, double y, float score, double range,
+  int frame_id)
 {
   PersonCandidate * nearest = nullptr;
   double nearest_distance = std::numeric_limits<double>::infinity();
@@ -457,12 +495,36 @@ void add_sighting(const rclcpp::Node::SharedPtr & node, double x, double y, floa
     candidates.emplace_back();
     nearest = &candidates.back();
     nearest->id = next_candidate_id++;
+    // One line per new candidate, with the range it was placed at: that is what tells
+    // a bad close-range placement (a person overflowing its box) from a real sighting
+    // when a run reports one person too many.
+    RCLCPP_INFO(
+      node->get_logger(), "New candidate %d at map x=%.2f y=%.2f (%.1f m away, score %.2f).",
+      nearest->id, x, y, range, score);
+  }
+
+  // Which viewpoint this sighting came from: one place is one candidate's worth of
+  // evidence. A candidate seen again from VIEWPOINT_SEPARATION away is corroborated,
+  // which is what makes it a person rather than a misplacement at one viewpoint
+  // (see stands_for_person() and report_people()).
+  if (current_waypoint >= 0 && current_waypoint < static_cast<int>(WAYPOINT_COUNT)) {
+    const MapWaypoint & here = WAYPOINTS[current_waypoint];
+    if (!nearest->has_view) {
+      nearest->view_x = here.x;
+      nearest->view_y = here.y;
+      nearest->has_view = true;
+    } else if (!nearest->corroborated &&
+      std::hypot(here.x - nearest->view_x, here.y - nearest->view_y) >= VIEWPOINT_SEPARATION)
+    {
+      nearest->corroborated = true;
+    }
   }
 
   nearest->sum_x += x;
   nearest->sum_y += y;
   nearest->sightings += 1;
   nearest->best_score = std::max(nearest->best_score, score);
+  nearest->frames.push_back(frame_id);
 
   if (nearest->sightings == CONFIRM_SIGHTINGS) {
     RCLCPP_INFO(
@@ -472,17 +534,54 @@ void add_sighting(const rclcpp::Node::SharedPtr & node, double x, double y, floa
   }
 }
 
-// Merge two candidates whose smooth means have come within MERGE_RADIUS of each
-// other, and only on that condition.
+// Whether a candidate has earned the protection of the structural guard: enough
+// sightings, and from more than one place. A run of boxes from a single viewpoint is
+// that viewpoint's misplacement, not a person (a 3 Hz detector delivers a dozen
+// frames in one 3.9 s spin, so a single viewpoint can look like strong support).
+bool stands_for_person(const PersonCandidate & candidate)
+{
+  return candidate.sightings >= ESTABLISHED_SIGHTINGS && candidate.corroborated;
+}
+
+// Whether one detection message ever held a box for both candidates. One person is
+// one box per image, so two people are boxes in the same image at some point; two
+// candidates that never shared an image are the same person placed from two viewpoints.
+// Both lists are ascending (sightings arrive in frame order), so this is a merge walk.
+bool never_seen_together(const PersonCandidate & a, const PersonCandidate & b)
+{
+  std::size_t i = 0;
+  std::size_t j = 0;
+  while (i < a.frames.size() && j < b.frames.size()) {
+    if (a.frames[i] == b.frames[j]) {
+      return false;
+    }
+    if (a.frames[i] < b.frames[j]) {
+      ++i;
+    } else {
+      ++j;
+    }
+  }
+  return true;
+}
+
+// Merge candidates that are one person, by three rules in the order of how sure they
+// are.
 //
-// The condition matters. An earlier version also joined candidates whose closest
-// individual sightings were within M, which did absorb duplicates but could chain:
-// with ~0.35 m of scatter per placement, two different people 1.5 m apart ended up
-// in one candidate in most arrangements, and a fused pair costs a person and its
-// accuracy at once. Duplicates are prevented at the other end instead, by the
-// support-dependent gate in association_gate(), so this rule can stay strict: two
-// people 1.5 m apart keep means 1.5 m apart and cannot be merged however their
-// individual placements scatter.
+// 1. Within SAME_PERSON_RADIUS there is no room for two people: merge, whatever support
+//    each candidate has collected.
+// 2. Within NEVER_SEEN_TOGETHER_RADIUS, two candidates that never appeared in the same
+//    image are one person, because one person is one box per image; two people 1.5 m
+//    apart are boxes in the same image and stay apart.
+// 3. Otherwise merging only absorbs a seed (a candidate that has just appeared, one or
+//    two sightings) into a person already found. Once both stand for a person - three
+//    sightings from two viewpoints - they are never joined.
+//
+// No single distance can do this. An earlier version joined candidates whose closest
+// individual sightings were within MERGE_RADIUS, which chained: with ~0.35 m of scatter
+// two people 1.5 m apart collapsed into one candidate. Preventing duplicates at the
+// other end instead (association_gate) kept that safe only while a placement was
+// accurate to a few tenths of a metre; at the speeds of this tour one person's
+// placements scatter by more than a metre, and rules 1 and 2 above are what remains.
 void merge_candidates(const rclcpp::Node::SharedPtr & node)
 {
   bool merged = true;
@@ -490,22 +589,37 @@ void merge_candidates(const rclcpp::Node::SharedPtr & node)
     merged = false;
     for (std::size_t i = 0; i < candidates.size() && !merged; ++i) {
       for (std::size_t j = i + 1; j < candidates.size(); ++j) {
-        // Structural half of the guard: merging exists to absorb a seed (a candidate
-        // that has just appeared, one or two sightings) into a person already found.
-        // Once both candidates have three sightings they each stand for a person, and
-        // they are never joined however close their means drift - the mean-distance
-        // test alone would only make that unlikely, not impossible.
-        if (candidates[i].sightings >= ESTABLISHED_SIGHTINGS &&
-          candidates[j].sightings >= ESTABLISHED_SIGHTINGS)
-        {
-          continue;
-        }
-
         const double gap = std::hypot(
           candidates[i].x() - candidates[j].x(),
           candidates[i].y() - candidates[j].y());
-        if (gap > MERGE_RADIUS) {
-          continue;
+
+        // Two candidates this close are one person, however well supported each of
+        // them is. This is what a split candidate looks like: at 2.5 rad/s a fast spin
+        // places some boxes up to a metre off at the same bearing, one of those strays
+        // seeds a second candidate before the first has a wide gate, and the guard
+        // below would then keep the two apart for ever.
+        const bool same_person = gap <= SAME_PERSON_RADIUS;
+        const char * reason = "one person, two candidates";
+
+        if (!same_person) {
+          // Too far to be the same spot, so the decision rests on the images: within
+          // NEVER_SEEN_TOGETHER_RADIUS, candidates that never shared one are one person
+          // however much support each collected; those that did share one are two.
+          const bool one_person = gap <= NEVER_SEEN_TOGETHER_RADIUS &&
+            never_seen_together(candidates[i], candidates[j]);
+          if (one_person) {
+            reason = "never in the same image";
+          } else {
+            // Structural half of the guard: merging exists to absorb a seed (a candidate
+            // that has just appeared, one or two sightings) into a person already found.
+            if (gap > MERGE_RADIUS) {
+              continue;
+            }
+            if (stands_for_person(candidates[i]) && stands_for_person(candidates[j])) {
+              continue;
+            }
+            reason = "seed absorbed";
+          }
         }
 
         candidates[i].sum_x += candidates[j].sum_x;
@@ -513,11 +627,23 @@ void merge_candidates(const rclcpp::Node::SharedPtr & node)
         candidates[i].sightings += candidates[j].sightings;
         candidates[i].best_score =
           std::max(candidates[i].best_score, candidates[j].best_score);
+        if (!candidates[i].has_view && candidates[j].has_view) {
+          candidates[i].view_x = candidates[j].view_x;
+          candidates[i].view_y = candidates[j].view_y;
+          candidates[i].has_view = true;
+        }
+        candidates[i].corroborated =
+          candidates[i].corroborated || candidates[j].corroborated;
+        candidates[i].frames.insert(
+          candidates[i].frames.end(),
+          candidates[j].frames.begin(), candidates[j].frames.end());
+        std::sort(candidates[i].frames.begin(), candidates[i].frames.end());
 
         RCLCPP_INFO(
           node->get_logger(),
-          "Merged person %d into person %d (%.2f m apart) -> map x=%.2f y=%.2f, %d sightings.",
-          candidates[j].id, candidates[i].id, gap,
+          "Merged person %d into person %d (%.2f m apart, %s) -> map x=%.2f y=%.2f, "
+          "%d sightings.",
+          candidates[j].id, candidates[i].id, gap, reason,
           candidates[i].x(), candidates[i].y(), candidates[i].sightings);
 
         candidates.erase(candidates.begin() + j);
@@ -560,7 +686,7 @@ void publish_markers(const rclcpp::Node::SharedPtr & node)
 
   for (std::size_t i = 0; i < candidates.size(); ++i) {
     const PersonCandidate & c = candidates[i];
-    if (c.sightings < CONFIRM_SIGHTINGS) {
+    if (c.sightings < CONFIRM_SIGHTINGS || !c.corroborated) {
       continue;
     }
 
@@ -713,6 +839,7 @@ Projection project_detections(
     }
   }
   const tf2::Vector3 camera_in_map = map_from_camera.getOrigin();
+  const int frame_id = ++frame_counter;
 
   for (const auto & detection : msg.detections) {
     const double u = detection.bbox.center.position.x;
@@ -800,6 +927,13 @@ Projection project_detections(
     // A box cut off at the top or bottom shows only part of the person, so its
     // implied height is a lower bound: only the upper limit applies then.
     const double range = (chosen - camera_in_map).length();
+    if (range < MIN_PERSON_RANGE) {
+      ++projection_stats.too_close;
+      RCLCPP_DEBUG(
+        node->get_logger(), "Box at u=%.0f rejected: %.2f m away, inside the plan's band.",
+        u, range);
+      continue;
+    }
     const double implied_height = h * range / fy;
     const bool cut_off = (v - h / 2.0) <= 1.0 || (v + h / 2.0) >= image_height - 1.0;
     if (implied_height > MAX_PERSON_HEIGHT || (!cut_off && implied_height < MIN_PERSON_HEIGHT)) {
@@ -820,7 +954,7 @@ Projection project_detections(
     RCLCPP_DEBUG(
       node->get_logger(), "Person box score %.2f at %.2f m -> map x=%.2f y=%.2f (%s).",
       score, range, chosen.x(), chosen.y(), source);
-    add_sighting(node, chosen.x(), chosen.y(), score);
+    add_sighting(node, chosen.x(), chosen.y(), score, range, frame_id);
   }
   merge_candidates(node);
   publish_markers(node);
@@ -1020,28 +1154,41 @@ void report_people(const rclcpp::Node::SharedPtr & node)
   RCLCPP_INFO(
     node->get_logger(),
     "Person boxes: %zu seen; placed %zu (depth+lidar agreeing %zu, disagreeing (lidar used) "
-    "%zu, depth only %zu, lidar only %zu); dropped: %zu no range, %zu implausible height; "
-    "%zu had no depth image or transform.",
-    placed + st.no_range + st.bad_height + st.no_tf, placed, st.agreed, st.disagreed,
-    st.depth_only, st.lidar_only, st.no_range, st.bad_height, st.no_tf);
+    "%zu, depth only %zu, lidar only %zu); dropped: %zu no range, %zu too close, %zu "
+    "implausible height; %zu had no depth image or transform.",
+    placed + st.no_range + st.too_close + st.bad_height + st.no_tf, placed, st.agreed,
+    st.disagreed, st.depth_only, st.lidar_only, st.no_range, st.too_close, st.bad_height,
+    st.no_tf);
   if (st.no_tf > 0 && !last_projection_tf_error.empty()) {
     RCLCPP_WARN(
       node->get_logger(), "Last transform error: %s", last_projection_tf_error.c_str());
   }
 
+  // A person is a candidate seen in more than one frame from more than one place.
+  // Everything else is printed too, with the reason, so a rejected candidate is never
+  // silently dropped: a pile of boxes from one spin is a misplacement at that
+  // viewpoint, not a person (docs/results_regression_scene.md, "the 3 Hz run").
   std::size_t confirmed = 0;
+  std::size_t ignored = 0;
   for (std::size_t i = 0; i < candidates.size(); ++i) {
     const PersonCandidate & c = candidates[i];
-    if (c.sightings >= CONFIRM_SIGHTINGS) {
+    if (c.sightings >= CONFIRM_SIGHTINGS && c.corroborated) {
       ++confirmed;
       RCLCPP_INFO(
         node->get_logger(), "  person %d: map x=%.2f y=%.2f, %d sightings, best score %.2f",
         c.id, c.x(), c.y(), c.sightings, c.best_score);
+    } else {
+      ++ignored;
+      RCLCPP_INFO(
+        node->get_logger(),
+        "  ignored candidate %d: map x=%.2f y=%.2f, %d sightings (%s).",
+        c.id, c.x(), c.y(), c.sightings,
+        c.corroborated ? "single sighting" : "one viewpoint only");
     }
   }
   RCLCPP_INFO(
-    node->get_logger(), "People found: %zu (plus %zu single sightings ignored).",
-    confirmed, candidates.size() - confirmed);
+    node->get_logger(), "People found: %zu (plus %zu candidates ignored).",
+    confirmed, ignored);
 
   publish_markers(node);  // final set, in case the last batch changed nothing
 }
@@ -1072,6 +1219,10 @@ void run_search(
       case SEND_GOAL: {
         const MapWaypoint & waypoint = WAYPOINTS[waypoint_index];
         auto goal = pose_at(waypoint.x, waypoint.y, waypoint.yaw);
+
+        // Detections placed from here until the next goal are credited to this
+        // viewpoint (see add_sighting()).
+        current_waypoint = static_cast<int>(waypoint_index);
 
         // Refresh first: after a failed goal the last known pose is the one from
         // before that goal started, and that misjudges the next deadline.
