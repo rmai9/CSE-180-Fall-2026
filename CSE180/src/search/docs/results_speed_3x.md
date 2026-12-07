@@ -113,6 +113,56 @@ to be restarted. The same defect at a tenth of the size is what put two extra "p
 first fast run (`results_regression_scene.md`). If repeats show it more often, the first thing
 to try is 2.0 rad/s: about 1 s more per waypoint, ~1.7 min on the tour.
 
+### Can a smaller viewpoint set shorten the tour?
+
+The viewpoint count, not their arrangement, sets the floor of the tour: each viewpoint costs one
+full spin plus one Nav2 goal, and the aisle path between them cannot follow the straight line from
+one to the next. `docs/experiments/tour_opt.py` prices that trade-off. It rebuilds the same floor
+model as `coverage_plan.py` (1074.6 m² of reachable floor on a 0.30 m grid, 2–6 m viewing band,
+71.6° field of view, line of sight), generates candidates on the same 0.45 m lattice (5515 of
+them), runs a greedy set cover to a requested coverage, repairs so every person in
+`scripts/people.csv` plus the two shipped people keeps two viewpoints at least 1.0 m apart — the
+corroboration rule in `search.cpp` — prunes redundant poses, and orders the survivors with one
+Dijkstra/2-opt pass, using the measured 3.94 s per spin and 1.19 s per aisle metre.
+
+Run on the shipped table it reproduces it exactly — 104 viewpoints, 98.0 % of 1074.6 m², 336.1 m
+of aisle path — and estimates 809 s against the 838 s measured, so the per-person view counts it
+reports (pair_a 7, pair_b 8, se_bay 6, east_mid 4, north_win 4, nw_aisle 4, south_bay 6,
+north_aisle 6, occluded_west 3, corner_sw 3) are the plan's own.
+
+| Coverage | Viewpoints | Aisle path | Weakest person | Estimated tour | Saving |
+|---|---|---|---|---|---|
+| 98.0 % (shipped) | 104 | 336.1 m | 3 views | 809 s | — |
+| 98.0 % | 95 | 363.5 m | 3 views | 807 s | 31 s |
+| **96.1 %** | **82** | **339.9 m** | **3 views** | **727 s** | **111 s** |
+| 94.1 % | 73 | 343.3 m | 2 views | 696 s | 142 s |
+| 92.3 % | 67 | 328.4 m | 2 views | 655 s | 183 s |
+| 90.5 % | 62 | 318.5 m | 2 views | 623 s | 215 s |
+
+100 % coverage needs 135 viewpoints, and 95 at 98 % saves almost nothing: the greedy cover pays
+for the dropped poses with a *longer* path, which cancels the spins it removes. The useful range
+is 82 to 62, i.e. 1.8 to 3.6 minutes, and below 94 % the weakest person falls to two viewpoints —
+one missed detection from being lost — so 82 viewpoints at 96.1 % is the only point worth running
+seriously: −111 s (−13 %) with every person still on three or more viewpoints.
+
+**Not adopted.** The 82-viewpoint plan (`tour_opt.py --step 0.45 --target 0.96 --write` rewrites
+the table) is a 13 % tour for 1.9 points of floor, but three attempts to validate it end to end
+failed for reasons outside the plan: one run was caught by the host suspending mid-tour, after
+which Nav2's container aborted in ImageMagick (`Magick: abort due to signal 11`) while configuring
+`docking_server` and the respawned nodes never re-activated, so every remaining goal was rejected;
+two clean restarts (24 and 55 of 82 waypoints) ended with AMCL adrift — `planner_server` could not
+plan from the pose it believed, e.g. (-4.61, 21.84) — and the rest of the goals timed out.
+
+Those runs did measure one thing cleanly: the cost of a waypoint. On the 55-waypoint segment the
+spins averaged **6.5 s** and the drives **7.7 s**, against 3.94 s and 3.88 s in the run above, so
+the simulator was turning over roughly half real time that day and wall-clock tour times from it
+are not comparable with the table. Within that run nothing about the plan misbehaved: no duplicate
+people and no phantoms over the 55 waypoints covered, and the one candidate it ignored
+(occluded_west) was a viewpoint whose corroboration had not been visited yet.
+
+So the shipped table stays at 104 viewpoints. The change is one command away once a full
+validation run is possible.
+
 ## Note on placement in the repo
 
 Caps 1 and the bond timeout live in installed ROS packages, not in the workspace, so they are

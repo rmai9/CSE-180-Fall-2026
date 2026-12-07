@@ -58,6 +58,7 @@ occupancy map directly; none needs ROS running.
 | File | What it does |
 |---|---|
 | `coverage_plan.py` | Derives the 104 viewpoints (reachable free cells, 2–6 m viewing band, 71.6° FOV, line of sight) and writes `coverage_plan.png`. Reports 98.0 % of 1074.6 m² covered. |
+| `tour_opt.py` | Prices viewpoint count against floor covered: the same floor and FOV model as `coverage_plan.py`, candidates on a 0.45 m lattice, a greedy set cover to the `--target` coverage(s), a repair that keeps two viewpoints ≥1.0 m apart on every person, redundancy pruning, then one Dijkstra/2-opt order pass using the measured 3.94 s per spin and 1.19 s per aisle metre. Prints the trade-off table and the `WAYPOINTS` block; `--write` rewrites the block in `search.cpp`. Reproduces the shipped plan exactly (104 viewpoints, 98.0 %, 336.1 m), which is what makes its estimates usable. Needs `numpy`. |
 | `people_coverage.py <csv>` | For each person in `people.csv`, counts viewpoints with a clear in-band sight line and names the nearest one. |
 | `pick_occluded_spot.py x0 x1 y0 y1` | Scans a region for spots with two or three sight lines beside shelving — the occluded case needs two usable views, not one. |
 | `spot_scan.py x0 x1 y0 y1 min_views` | Lists well-covered open spots; used to place the 1.5 m regression pair where weak coverage could not mask a fusion. |
