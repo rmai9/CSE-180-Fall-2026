@@ -1,8 +1,8 @@
 // search -- final project: find the people in the warehouse map and report them.
 //
 // The robot drives a tour of map-derived viewpoints (WAYPOINTS, from the occupancy
-// map), turns a full circle at each of them, and drives back to the pose it saved at
-// startup. While it does, every person box from the discover node (/detections) is
+// map), turns at each of them through the directions not seen yet, and drives back to
+// the pose it saved at startup. While it does, every person box from the discover node (/detections) is
 // placed in the map using the depth image for distance, cross-checked against the
 // lidar (docs/discover_plan.md, step 13), merged into person candidates, published
 // live on /people_markers as a MarkerArray, and printed as a final list with each
@@ -50,149 +50,94 @@
 // ---------------------------------------------------------------------------
 // Search plan, in the map frame: derived from the occupancy map, not hand-picked.
 //
-// docs/experiments/coverage_plan.py loads warehouse.pgm, keeps the floor a person
-// could stand on (free, >= 0.40 m clearance) and the poses the robot can reach
-// (>= 0.30 m clearance, connected to the start pose), and counts a pose as seeing
-// a floor cell when the straight segment between them crosses no occupied or
-// unknown cell and is 2.0-6.0 m long. 2.0 m is the near limit where a standing
-// person is cropped out of the frame; 6.0 m is the conservative end of the
-// measured detection range (step 11).
+// docs/experiments/sweep_plan.py keeps the floor a person could stand on (free,
+// >= 0.40 m clearance, 1074.6 m2) and counts a piece of it as seen from a camera
+// pose when it is 2.0-6.0 m away, in the field of view, and no occupied or unknown
+// map cell lies between. 2.0 m is the near limit where a standing person is cropped
+// out of the frame; 6.0 m is the conservative end of the measured detection range.
 //
-// Greedy set cover gives 104 viewpoints for 98.0 % of the 1074.6 m2 of standable
-// floor (21 m2 left in slivers behind shelves), and each is given the heading of
-// the floor it is responsible for. The robot then spins a full turn at every
-// viewpoint, so the camera's 71.6 deg horizontal field of view does not
-// constrain the plan -- only range and line of sight do.
+// It counts what the camera sees while driving as well as at the stops, and asks for
+// every piece of floor to be seen from two places >= 1.0 m apart, because that is what
+// it takes for a person standing there to be reported (VIEWPOINT_SEPARATION). At each
+// stop the robot turns only through the directions that still add something:
+//   yaw    heading at which the sweep starts (the heading the robot arrives with);
+//   sweep  signed angle the camera has to pass through from there, 0 = no turn. The
+//          view is 1.25 rad wide, so 5.24 rad (300 deg) already looks all the way round.
 //
-// The order below is not the plan's straight-line nearest-neighbour order: it is
-// the same 104 viewpoints after 2-opt on the length of the free-space path they
-// would actually drive (order_tour.py). In this map the two differ a lot --
-// 428.6 m against 336.1 m, because a straight line between viewpoints can cross
-// a shelf row and the aisle detour is 5-10x the cord.
-//
-// Re-generate the set (and a straight-line order) with:
-//   python3 docs/experiments/coverage_plan.py --person-clearance 0.40 --target 0.98
-// then re-order it in place with:
-//   python3 docs/experiments/order_tour.py --write
+// Re-generate with:
+//   python3 docs/experiments/sweep_plan.py --write
 // ---------------------------------------------------------------------------
 struct MapWaypoint
 {
   double x;
   double y;
   double yaw;
-  const char * name;
+  double sweep;
 };
 
 const MapWaypoint WAYPOINTS[] = {
-  {2.90, -21.31, 2.918, "wp 1/104, covers 28 m2"},
-  {4.40, -22.06, 2.845, "wp 2/104, covers 22 m2"},
-  {8.90, -22.81, 1.422, "wp 3/104, covers 23 m2"},
-  {10.40, -21.31, 1.692, "wp 4/104, covers 26 m2"},
-  {8.90, -19.81, 0.076, "wp 5/104, covers 27 m2"},
-  {10.40, -18.31, -0.585, "wp 6/104, covers 26 m2"},
-  {8.90, -16.81, -0.038, "wp 7/104, covers 26 m2"},
-  {10.40, -15.31, -0.035, "wp 8/104, covers 30 m2"},
-  {10.40, -13.81, 0.941, "wp 9/104, covers 29 m2"},
-  {11.90, -10.81, 2.639, "wp 10/104, covers 30 m2"},
-  {10.40, -10.81, 0.381, "wp 11/104, covers 32 m2"},
-  {10.40, -7.81, -0.037, "wp 12/104, covers 34 m2"},
-  {8.90, -6.31, 0.096, "wp 13/104, covers 32 m2"},
-  {8.90, -3.31, 0.700, "wp 14/104, covers 40 m2"},
-  {10.40, -1.06, -2.689, "wp 15/104, covers 33 m2"},
-  {11.90, 0.44, -2.518, "wp 16/104, covers 25 m2"},
-  {8.90, -0.31, -0.923, "wp 17/104, covers 41 m2"},
-  {8.90, 1.19, -1.748, "wp 18/104, covers 37 m2"},
-  {5.90, 4.19, -2.141, "wp 19/104, covers 38 m2"},
-  {8.90, 5.69, 2.887, "wp 20/104, covers 14 m2"},
-  {8.90, 7.19, -2.159, "wp 21/104, covers 15 m2"},
-  {13.40, 5.69, 2.361, "wp 22/104, covers 10 m2"},
-  {14.15, 8.69, 2.612, "wp 23/104, covers 12 m2"},
-  {13.40, 13.19, 2.835, "wp 24/104, covers 26 m2"},
-  {10.40, 13.19, 1.807, "wp 25/104, covers 33 m2"},
-  {10.40, 16.19, -1.535, "wp 26/104, covers 39 m2"},
-  {10.40, 19.19, 0.785, "wp 27/104, covers 38 m2"},
-  {10.40, 20.69, -2.120, "wp 28/104, covers 36 m2"},
-  {8.90, 20.69, -0.036, "wp 29/104, covers 37 m2"},
-  {10.40, 23.69, -1.831, "wp 30/104, covers 26 m2"},
-  {7.40, 23.69, -1.491, "wp 31/104, covers 27 m2"},
-  {2.90, 23.69, -1.571, "wp 32/104, covers 26 m2"},
-  {-0.10, 23.69, -1.232, "wp 33/104, covers 23 m2"},
-  {-1.60, 23.69, -0.776, "wp 34/104, covers 18 m2"},
-  {-7.60, 23.69, -2.752, "wp 35/104, covers 7 m2"},
-  {-9.10, 23.69, -2.471, "wp 36/104, covers 9 m2"},
-  {-10.60, 24.44, -1.868, "wp 37/104, covers 12 m2"},
-  {-12.10, 23.69, -1.371, "wp 38/104, covers 12 m2"},
-  {-13.60, 19.94, -0.085, "wp 39/104, covers 14 m2"},
-  {-13.60, 19.19, -0.013, "wp 40/104, covers 17 m2"},
-  {-13.60, 16.19, 0.012, "wp 41/104, covers 17 m2"},
-  {-13.60, 14.69, -0.041, "wp 42/104, covers 17 m2"},
-  {-14.35, 13.19, -0.089, "wp 43/104, covers 15 m2"},
-  {-13.60, 11.69, 0.676, "wp 44/104, covers 15 m2"},
-  {-13.60, 10.19, 1.142, "wp 45/104, covers 12 m2"},
-  {-9.10, 19.94, 0.707, "wp 46/104, covers 6 m2"},
-  {-4.60, 23.69, -0.499, "wp 47/104, covers 10 m2"},
-  {-3.85, 23.69, -0.686, "wp 48/104, covers 12 m2"},
-  {-1.60, 24.44, -1.067, "wp 49/104, covers 17 m2"},
-  {8.90, 14.69, -0.070, "wp 50/104, covers 38 m2"},
-  {7.40, 13.19, 1.272, "wp 51/104, covers 33 m2"},
-  {6.65, 13.19, 1.440, "wp 52/104, covers 26 m2"},
-  {2.90, 14.69, -1.666, "wp 53/104, covers 29 m2"},
-  {-0.10, 13.19, 1.132, "wp 54/104, covers 28 m2"},
-  {-1.60, 13.19, 1.116, "wp 55/104, covers 27 m2"},
-  {-3.10, 14.69, -1.387, "wp 56/104, covers 26 m2"},
-  {-4.60, 13.19, 1.114, "wp 57/104, covers 28 m2"},
-  {-7.60, 13.19, -0.347, "wp 58/104, covers 21 m2"},
-  {-6.10, 11.69, 2.076, "wp 59/104, covers 26 m2"},
-  {-6.10, 10.94, 1.793, "wp 60/104, covers 22 m2"},
-  {-6.10, 4.19, -1.100, "wp 61/104, covers 42 m2"},
-  {-4.60, 3.44, -1.173, "wp 62/104, covers 37 m2"},
-  {-3.10, 2.69, -2.034, "wp 63/104, covers 47 m2"},
-  {-1.60, 4.19, -1.613, "wp 64/104, covers 43 m2"},
-  {1.40, 4.19, -1.600, "wp 65/104, covers 42 m2"},
-  {1.40, 2.69, 1.025, "wp 66/104, covers 45 m2"},
-  {5.90, 1.19, 2.660, "wp 67/104, covers 42 m2"},
-  {2.90, -3.31, 0.854, "wp 68/104, covers 33 m2"},
-  {1.40, -6.31, -0.281, "wp 69/104, covers 24 m2"},
-  {2.90, -6.31, 2.948, "wp 70/104, covers 27 m2"},
-  {2.90, -7.81, -3.130, "wp 71/104, covers 25 m2"},
-  {-0.10, -9.31, 0.000, "wp 72/104, covers 26 m2"},
-  {2.90, -10.81, 3.142, "wp 73/104, covers 25 m2"},
-  {2.90, -13.81, -3.142, "wp 74/104, covers 25 m2"},
-  {2.90, -18.31, -2.984, "wp 75/104, covers 26 m2"},
-  {1.40, -18.31, -0.193, "wp 76/104, covers 26 m2"},
-  {-6.10, -21.31, 0.170, "wp 77/104, covers 23 m2"},
-  {-6.10, -16.81, -0.010, "wp 78/104, covers 20 m2"},
-  {-4.60, -15.31, -3.135, "wp 79/104, covers 20 m2"},
-  {-6.10, -13.81, -0.066, "wp 80/104, covers 20 m2"},
-  {-4.60, -12.31, 3.110, "wp 81/104, covers 19 m2"},
-  {-6.10, -10.81, -0.043, "wp 82/104, covers 19 m2"},
-  {-4.60, -9.31, -3.085, "wp 83/104, covers 19 m2"},
-  {-6.10, -4.81, 1.207, "wp 84/104, covers 28 m2"},
-  {-6.10, -1.81, 1.513, "wp 85/104, covers 38 m2"},
-  {-9.10, 2.69, -0.814, "wp 86/104, covers 40 m2"},
-  {-10.60, -0.31, 0.037, "wp 87/104, covers 38 m2"},
-  {-12.10, -1.06, 0.202, "wp 88/104, covers 28 m2"},
-  {-9.10, -1.81, 1.756, "wp 89/104, covers 40 m2"},
-  {-10.60, -3.31, 1.693, "wp 90/104, covers 35 m2"},
-  {-10.60, -4.81, 2.782, "wp 91/104, covers 25 m2"},
-  {-12.10, -4.81, 1.168, "wp 92/104, covers 25 m2"},
-  {-13.60, -12.31, -0.012, "wp 93/104, covers 21 m2"},
-  {-13.60, -15.31, -0.075, "wp 94/104, covers 21 m2"},
-  {-10.60, -13.81, -3.126, "wp 95/104, covers 21 m2"},
-  {-10.60, -16.81, -3.101, "wp 96/104, covers 22 m2"},
-  {-12.10, -16.81, -3.038, "wp 97/104, covers 19 m2"},
-  {-12.10, -19.81, 2.356, "wp 98/104, covers 19 m2"},
-  {-10.60, -19.81, 3.002, "wp 99/104, covers 21 m2"},
-  {-10.60, -22.81, 1.609, "wp 100/104, covers 20 m2"},
-  {-9.10, -24.31, 1.367, "wp 101/104, covers 20 m2"},
-  {-6.10, -24.31, 1.363, "wp 102/104, covers 20 m2"},
-  {-3.10, -24.31, 1.648, "wp 103/104, covers 22 m2"},
-  {1.40, -22.81, 1.317, "wp 104/104, covers 26 m2"},
+  {8.90, -22.81, 0.550, -0.524},
+  {10.40, -21.31, 0.785, -4.712},
+  {10.40, -18.31, 1.242, -3.665},
+  {10.40, -15.31, 1.531, -4.189},
+  {11.90, -10.81, 1.571, 3.665},
+  {10.40, -10.81, 3.142, 5.236},
+  {8.90, -6.31, 1.571, -2.618},
+  {8.90, -3.31, 1.571, -1.571},
+  {11.90, 0.44, 1.352, 4.189},
+  {5.90, 1.19, -2.881, -3.142},
+  {13.40, 5.69, -0.706, -2.618},
+  {13.40, 13.19, 1.903, 2.618},
+  {10.40, 16.19, 2.356, 4.189},
+  {10.40, 20.69, 1.571, -1.571},
+  {10.40, 23.69, 1.571, -3.665},
+  {2.90, 23.69, 3.142, 2.094},
+  {-0.10, 23.69, 3.142, 1.047},
+  {-13.60, 10.19, -2.168, 2.618},
+  {-13.60, 16.19, 1.571, -2.618},
+  {-10.60, 24.44, 1.007, 0.000},
+  {-9.10, 19.94, -2.497, -2.618},
+  {-1.60, 23.69, -0.398, -1.571},
+  {8.90, 14.69, -1.571, 0.000},
+  {2.90, 14.69, 3.026, 5.236},
+  {-0.10, 13.19, -2.356, 4.189},
+  {-3.10, 14.69, 2.356, -4.189},
+  {-4.60, 13.19, -2.248, 0.000},
+  {-7.60, 13.19, -2.728, -3.665},
+  {-6.10, 11.69, -0.785, 4.189},
+  {-9.10, 2.69, -2.160, -3.142},
+  {-4.60, 3.44, 0.000, 2.094},
+  {-3.10, 2.69, -0.766, -3.665},
+  {-1.60, 4.19, 0.785, 0.000},
+  {1.40, 2.69, -0.785, 4.712},
+  {2.90, -3.31, -1.571, 5.236},
+  {2.90, -6.31, -1.571, -2.618},
+  {2.90, -7.81, -1.571, -2.618},
+  {2.90, -10.81, -1.571, -1.047},
+  {2.90, -13.81, -1.571, -1.571},
+  {-6.10, -16.81, 2.356, 4.712},
+  {-6.10, -13.81, 1.642, 5.236},
+  {-6.10, -10.81, 1.571, 0.000},
+  {-4.60, -9.31, 0.785, 0.000},
+  {-6.10, -4.81, 1.571, -1.047},
+  {-9.10, -1.81, 2.965, 0.000},
+  {-10.60, -0.31, 2.356, -4.712},
+  {-12.10, -1.06, -2.372, 0.000},
+  {-10.60, -3.31, -0.785, -1.047},
+  {-12.10, -4.81, -2.315, 0.000},
+  {-12.10, -16.81, -1.571, -2.094},
+  {-12.10, -19.81, -1.571, 0.000},
+  {-10.60, -22.81, -0.660, -2.618},
+  {-6.10, -24.31, -0.642, -4.712},
 };
 
 const std::size_t WAYPOINT_COUNT = sizeof(WAYPOINTS) / sizeof(WAYPOINTS[0]);
 
-const double SPIN_ANGLE = 6.283185307179586;  // rad, a full turn at each viewpoint
+const double TWO_PI = 6.283185307179586;
+const double FULL_SWEEP = 5.236;     // rad: this far from any heading sees every direction
+// The plan counts a view 60 deg wide and the camera's is 71.6, so a sweep that starts
+// this far past its planned heading still shows everything the plan relies on.
+const double SWEEP_START_TOLERANCE = 0.10;  // rad
 const double SPIN_TIMEOUT = 60.0;    // s of wall clock
 
 // Goal deadline. Nav2's own progress checker already aborts a goal that stops
@@ -306,7 +251,7 @@ const double SAME_PERSON_RADIUS = 0.8;
 // apart. Distance alone cannot decide this: at 6-7 m a person's placements scatter by
 // up to 1.2 m in bearing, more than half the 1.5 m that must keep two people apart.
 const double NEVER_SEEN_TOGETHER_RADIUS = 2.0;
-// m between the viewpoint that first saw a candidate and a second one. A candidate
+// m between the camera position that first saw a candidate and a second one. A candidate
 // only ever seen from one place is that viewpoint's misplacement, not a person.
 const double VIEWPOINT_SEPARATION = 1.0;
 // Sightings at which a candidate stands for a person rather than a seed; from then
@@ -327,10 +272,9 @@ struct PersonCandidate
   double sum_y = 0.0;
   int sightings = 0;
   float best_score = 0.0f;
-  double view_x = 0.0;           // viewpoint the first sighting was taken from
+  double view_x = 0.0;           // camera position of the first sighting
   double view_y = 0.0;
-  bool has_view = false;
-  bool corroborated = false;     // also seen from a viewpoint VIEWPOINT_SEPARATION away
+  bool corroborated = false;     // also seen from VIEWPOINT_SEPARATION away
   std::vector<int> frames;       // ids of the images this candidate was seen in, ascending
   double x() const {return sum_x / sightings;}
   double y() const {return sum_y / sightings;}
@@ -354,9 +298,6 @@ std::deque<Pending> pending_detections;
 sensor_msgs::msg::CameraInfo::ConstSharedPtr camera_info;
 std::vector<PersonCandidate> candidates;
 int next_candidate_id = 1;       // sources of PersonCandidate::id
-// Index into WAYPOINTS of the viewpoint being served, set by run_search() and read
-// by add_sighting(): detections are credited to the viewpoint they were taken at.
-int current_waypoint = -1;
 // Id of the detection message being placed, so a candidate remembers which images it
 // was seen in (see never_seen_together()).
 int frame_counter = 0;
@@ -478,7 +419,7 @@ double association_gate(int sightings)
 // or start a new candidate.
 void add_sighting(
   const rclcpp::Node::SharedPtr & node, double x, double y, float score, double range,
-  int frame_id)
+  int frame_id, double camera_x, double camera_y)
 {
   PersonCandidate * nearest = nullptr;
   double nearest_distance = std::numeric_limits<double>::infinity();
@@ -495,6 +436,8 @@ void add_sighting(
     candidates.emplace_back();
     nearest = &candidates.back();
     nearest->id = next_candidate_id++;
+    nearest->view_x = camera_x;
+    nearest->view_y = camera_y;
     // One line per new candidate, with the range it was placed at: that is what tells
     // a bad close-range placement (a person overflowing its box) from a real sighting
     // when a run reports one person too many.
@@ -503,21 +446,13 @@ void add_sighting(
       nearest->id, x, y, range, score);
   }
 
-  // Which viewpoint this sighting came from: one place is one candidate's worth of
-  // evidence. A candidate seen again from VIEWPOINT_SEPARATION away is corroborated,
-  // which is what makes it a person rather than a misplacement at one viewpoint
-  // (see stands_for_person() and report_people()).
-  if (current_waypoint >= 0 && current_waypoint < static_cast<int>(WAYPOINT_COUNT)) {
-    const MapWaypoint & here = WAYPOINTS[current_waypoint];
-    if (!nearest->has_view) {
-      nearest->view_x = here.x;
-      nearest->view_y = here.y;
-      nearest->has_view = true;
-    } else if (!nearest->corroborated &&
-      std::hypot(here.x - nearest->view_x, here.y - nearest->view_y) >= VIEWPOINT_SEPARATION)
-    {
-      nearest->corroborated = true;
-    }
+  // Where this sighting was taken from: one place is one candidate's worth of evidence.
+  // A candidate seen again from VIEWPOINT_SEPARATION away is corroborated, which is what
+  // makes it a person rather than a misplacement at one viewpoint (see
+  // stands_for_person() and report_people()). The camera's own position is used, not
+  // the stop being served, so two looks on the way to one stop count as two places.
+  if (std::hypot(camera_x - nearest->view_x, camera_y - nearest->view_y) >= VIEWPOINT_SEPARATION) {
+    nearest->corroborated = true;
   }
 
   nearest->sum_x += x;
@@ -627,13 +562,11 @@ void merge_candidates(const rclcpp::Node::SharedPtr & node)
         candidates[i].sightings += candidates[j].sightings;
         candidates[i].best_score =
           std::max(candidates[i].best_score, candidates[j].best_score);
-        if (!candidates[i].has_view && candidates[j].has_view) {
-          candidates[i].view_x = candidates[j].view_x;
-          candidates[i].view_y = candidates[j].view_y;
-          candidates[i].has_view = true;
-        }
         candidates[i].corroborated =
-          candidates[i].corroborated || candidates[j].corroborated;
+          candidates[i].corroborated || candidates[j].corroborated ||
+          std::hypot(
+          candidates[i].view_x - candidates[j].view_x,
+          candidates[i].view_y - candidates[j].view_y) >= VIEWPOINT_SEPARATION;
         candidates[i].frames.insert(
           candidates[i].frames.end(),
           candidates[j].frames.begin(), candidates[j].frames.end());
@@ -661,8 +594,8 @@ enum class Projection { DONE, RETRY };
 //
 // Called whenever a batch of boxes has been placed, so RViz shows the robot's
 // current belief while the search is still running, and once more at the end.
-// Marker ids follow the candidate index, so a person seen again updates its own
-// marker instead of adding another one. Only confirmed people get a marker -- a
+// Marker ids and labels use the person's id, the same number the log and the final
+// report print, so a person seen again updates its own marker. Only confirmed people get a marker -- a
 // single sighting is not a person yet (CONFIRM_SIGHTINGS). The publisher is
 // transient-local, so an RViz started halfway through the tour receives the
 // latest set immediately instead of waiting for the next sighting.
@@ -676,8 +609,7 @@ void publish_markers(const rclcpp::Node::SharedPtr & node)
   visualization_msgs::msg::MarkerArray array;
 
   // Clear the whole namespace every time rather than once per run: merging
-  // candidates renumbers them, so markers of people that no longer exist would
-  // otherwise stay in RViz for ever.
+  // removes candidates, and their markers would otherwise stay in RViz for ever.
   visualization_msgs::msg::Marker clear;
   clear.header.frame_id = MAP_FRAME;
   clear.header.stamp = node->now();
@@ -711,14 +643,14 @@ void publish_markers(const rclcpp::Node::SharedPtr & node)
     array.markers.push_back(sphere);
 
     visualization_msgs::msg::Marker label = sphere;
-    label.id = static_cast<int>(i) + 1000;
+    label.id = c.id + 1000;
     label.type = visualization_msgs::msg::Marker::TEXT_VIEW_FACING;
     label.pose.position.z = 1.3;
     label.scale.z = 0.3;
     label.color.r = 1.0f;
     label.color.g = 1.0f;
     label.color.b = 1.0f;
-    label.text = "P" + std::to_string(i + 1) + " (" + std::to_string(c.sightings) + ")";
+    label.text = "P" + std::to_string(c.id) + " (" + std::to_string(c.sightings) + ")";
     array.markers.push_back(label);
   }
 
@@ -954,7 +886,9 @@ Projection project_detections(
     RCLCPP_DEBUG(
       node->get_logger(), "Person box score %.2f at %.2f m -> map x=%.2f y=%.2f (%s).",
       score, range, chosen.x(), chosen.y(), source);
-    add_sighting(node, chosen.x(), chosen.y(), score, range, frame_id);
+    add_sighting(
+      node, chosen.x(), chosen.y(), score, range, frame_id,
+      camera_in_map.x(), camera_in_map.y());
   }
   merge_candidates(node);
   publish_markers(node);
@@ -1193,12 +1127,42 @@ void report_people(const rclcpp::Node::SharedPtr & node)
   publish_markers(node);  // final set, in case the last batch changed nothing
 }
 
+// Signed angle to turn from heading `yaw` so the camera passes through every heading
+// of the waypoint's sweep, whichever way round is shorter.
+//
+// The robot rarely arrives with exactly the planned heading (the goal checker accepts
+// any), so the turn also has to reach the sweep's near end first. Turning FULL_SWEEP
+// looks everywhere from any start, so nothing longer is ever needed.
+double sweep_turn(const MapWaypoint & waypoint, double yaw)
+{
+  if (waypoint.sweep == 0.0) {
+    return 0.0;
+  }
+  const double length = std::abs(waypoint.sweep);
+  const double low = std::min(waypoint.yaw, waypoint.yaw + waypoint.sweep);
+
+  // Angle to the near end of the sweep in the turning direction, in [-tolerance, 2 pi).
+  auto lead = [](double angle) {
+      angle = std::fmod(std::fmod(angle, TWO_PI) + TWO_PI, TWO_PI);
+      return angle > TWO_PI - SWEEP_START_TOLERANCE ? angle - TWO_PI : angle;
+    };
+  const double left = std::min(FULL_SWEEP, lead(low - yaw) + length);
+  const double right = std::min(FULL_SWEEP, lead(yaw - (low + length)) + length);
+
+  if (left == right) {
+    return std::copysign(left, waypoint.sweep);  // a full sweep: the plan's direction
+  }
+  return left < right ? left : -right;
+}
+
 // ---------------------------------------------------------------------------
 // The search state machine.
 //
 // One goal per state transition, exactly like the switch in scout.cpp: send,
-// then wait, then advance. A failed waypoint does not stop the search -- it is
-// counted and the robot moves on -- but a failed return home is reported.
+// then wait, then advance. A failed waypoint does not stop the search: the robot
+// moves on and tries it once more after the last one, since a goal usually fails for
+// a passing reason and each stop is responsible for floor no other stop sees. A failed
+// return home is reported.
 // ---------------------------------------------------------------------------
 void run_search(
   Navigator & navigator, const rclcpp::Node::SharedPtr & node,
@@ -1207,22 +1171,38 @@ void run_search(
   enum State { SEND_GOAL, WAIT_GOAL, SEND_SPIN, WAIT_SPIN, SEND_HOME, WAIT_HOME, DONE };
 
   State state = SEND_GOAL;
-  std::size_t waypoint_index = 0;
+  std::vector<std::size_t> route;      // indices into WAYPOINTS; failures are appended once
+  for (std::size_t i = 0; i < WAYPOINT_COUNT; ++i) {
+    route.push_back(i);
+  }
+  std::size_t leg = 0;                 // index into route
   std::size_t waypoints_reached = 0;
-  std::size_t waypoint_failures = 0;
   std::size_t spins_completed = 0;
+  double turned = 0.0;                 // rad, all sweeps together
   double goal_timeout = MIN_GOAL_TIMEOUT;
   std::string home_status = "not attempted";
+
+  auto next_leg = [&]() {
+      ++leg;
+      state = (leg < route.size()) ? SEND_GOAL : SEND_HOME;
+    };
+  auto goal_failed = [&](const char * why) {
+      const bool retry = leg < WAYPOINT_COUNT;
+      RCLCPP_WARN(
+        node->get_logger(), "Waypoint %zu/%zu failed (%s); %s.",
+        route[leg] + 1, WAYPOINT_COUNT, why,
+        retry ? "will try it once more at the end" : "giving up on it");
+      if (retry) {
+        route.push_back(route[leg]);
+      }
+      next_leg();
+    };
 
   while (running() && state != DONE) {
     switch (state) {
       case SEND_GOAL: {
-        const MapWaypoint & waypoint = WAYPOINTS[waypoint_index];
+        const MapWaypoint & waypoint = WAYPOINTS[route[leg]];
         auto goal = pose_at(waypoint.x, waypoint.y, waypoint.yaw);
-
-        // Detections placed from here until the next goal are credited to this
-        // viewpoint (see add_sighting()).
-        current_waypoint = static_cast<int>(waypoint_index);
 
         // Refresh first: after a failed goal the last known pose is the one from
         // before that goal started, and that misjudges the next deadline.
@@ -1232,27 +1212,19 @@ void run_search(
 
         RCLCPP_INFO(
           node->get_logger(),
-          "Waypoint %zu/%zu (%s): map-frame goal x=%.2f y=%.2f yaw=%.2f, "
-          "%.1f m away, deadline %.0f s",
-          waypoint_index + 1, WAYPOINT_COUNT, waypoint.name,
-          waypoint.x, waypoint.y, waypoint.yaw, distance, goal_timeout);
+          "Waypoint %zu/%zu: map-frame goal x=%.2f y=%.2f, %.1f m away, deadline %.0f s",
+          route[leg] + 1, WAYPOINT_COUNT, waypoint.x, waypoint.y, distance, goal_timeout);
 
         if (navigator.GoToPose(goal)) {
           state = WAIT_GOAL;
         } else {
-          RCLCPP_ERROR(
-            node->get_logger(),
-            "Waypoint %zu/%zu: goal was not accepted, skipping it.",
-            waypoint_index + 1, WAYPOINT_COUNT);
-          ++waypoint_failures;
-          ++waypoint_index;
-          state = (waypoint_index < WAYPOINT_COUNT) ? SEND_GOAL : SEND_HOME;
+          goal_failed("goal was not accepted");
         }
         break;
       }
 
       case WAIT_GOAL: {
-        const MapWaypoint & waypoint = WAYPOINTS[waypoint_index];
+        const MapWaypoint & waypoint = WAYPOINTS[route[leg]];
         const Outcome outcome = wait_for_task(navigator, node, goal_timeout);
 
         if (outcome == Outcome::SHUTDOWN) {
@@ -1267,34 +1239,32 @@ void run_search(
           RCLCPP_INFO(
             node->get_logger(),
             "Waypoint %zu/%zu reached; robot is %.2f m from the requested pose.",
-            waypoint_index + 1, WAYPOINT_COUNT,
+            route[leg] + 1, WAYPOINT_COUNT,
             planar_distance(robot_pose, waypoint.x, waypoint.y));
           state = SEND_SPIN;
           break;
         }
 
-        ++waypoint_failures;
-        RCLCPP_WARN(
-          node->get_logger(),
-          "Waypoint %zu/%zu failed (%s); continuing with the next waypoint.",
-          waypoint_index + 1, WAYPOINT_COUNT, outcome_name(outcome));
-        ++waypoint_index;
-        state = (waypoint_index < WAYPOINT_COUNT) ? SEND_GOAL : SEND_HOME;
+        goal_failed(outcome_name(outcome));
         break;
       }
 
       case SEND_SPIN: {
+        const double turn = sweep_turn(WAYPOINTS[route[leg]], yaw_of(robot_pose.orientation));
+        if (turn == 0.0) {
+          next_leg();  // everything to see from here was seen on the way
+          break;
+        }
         RCLCPP_INFO(
           node->get_logger(),
-          "Looking around: sending Spin %.2f rad, deadline %.0f s.",
-          SPIN_ANGLE, SPIN_TIMEOUT);
+          "Looking around: sending Spin %.2f rad, deadline %.0f s.", turn, SPIN_TIMEOUT);
 
-        if (navigator.Spin(SPIN_ANGLE)) {
+        if (navigator.Spin(turn)) {
+          turned += std::abs(turn);
           state = WAIT_SPIN;
         } else {
           RCLCPP_ERROR(node->get_logger(), "Spin request was not accepted.");
-          ++waypoint_index;
-          state = (waypoint_index < WAYPOINT_COUNT) ? SEND_GOAL : SEND_HOME;
+          next_leg();
         }
         break;
       }
@@ -1314,16 +1284,15 @@ void run_search(
           RCLCPP_INFO(
             node->get_logger(),
             "Spin finished at waypoint %zu/%zu; robot yaw is now %.2f rad.",
-            waypoint_index + 1, WAYPOINT_COUNT, yaw_of(robot_pose.orientation));
+            route[leg] + 1, WAYPOINT_COUNT, yaw_of(robot_pose.orientation));
         } else {
           RCLCPP_WARN(
             node->get_logger(),
             "Spin at waypoint %zu/%zu did not finish (%s); continuing.",
-            waypoint_index + 1, WAYPOINT_COUNT, outcome_name(outcome));
+            route[leg] + 1, WAYPOINT_COUNT, outcome_name(outcome));
         }
 
-        ++waypoint_index;
-        state = (waypoint_index < WAYPOINT_COUNT) ? SEND_GOAL : SEND_HOME;
+        next_leg();
         break;
       }
 
@@ -1383,9 +1352,8 @@ void run_search(
 
   RCLCPP_INFO(
     node->get_logger(),
-    "Search finished: %zu/%zu waypoints reached, %zu failed, %zu spin(s) done, home %s.",
-    waypoints_reached, WAYPOINT_COUNT, waypoint_failures, spins_completed,
-    home_status.c_str());
+    "Search finished: %zu/%zu waypoints reached, %zu spin(s) done (%.1f full turns), home %s.",
+    waypoints_reached, WAYPOINT_COUNT, spins_completed, turned / TWO_PI, home_status.c_str());
   report_people(node);
 }
 
@@ -1407,7 +1375,7 @@ int main(int argc, char ** argv)
   executor->add_node(node);
 
   tf_buffer = std::make_shared<tf2_ros::Buffer>(node->get_clock());
-  tf2_ros::TransformListener tf_listener(*tf_buffer, node, false);
+  auto tf_listener = std::make_unique<tf2_ros::TransformListener>(*tf_buffer, node, false);
 
   // Perception inputs (all serviced by spin_node() in the wait loops).
   auto scan_sub = node->create_subscription<sensor_msgs::msg::LaserScan>(
@@ -1495,6 +1463,15 @@ int main(int argc, char ** argv)
   } else {
     RCLCPP_INFO(node->get_logger(), "search finished, exiting.");
   }
+
+  // Release the globals here. Left to static destruction they outlive the DDS library,
+  // and the process aborted (exit -6), crashed or hung after printing its results; a hung
+  // one kept the launch, and with it a second detector, alive into the next run.
+  executor->remove_node(node);
+  executor.reset();
+  marker_pub.reset();
+  tf_listener.reset();
+  tf_buffer.reset();
   rclcpp::shutdown();
   return exit_code;
 }

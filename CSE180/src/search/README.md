@@ -4,8 +4,8 @@ Package that will make the TurtleBot4 search the warehouse map for people, repor
 they are, and drive back home.
 
 **Status: full tour with perception, validated against twelve people.** `discover`
-(YOLOv8n ONNX) and `search` run together: 104 viewpoints derived from the occupancy map, a
-full turn at each, depth-primary person localisation with a lidar cross-check, merging (a
+(YOLOv8n ONNX) and `search` run together: 53 stops derived from the occupancy map, at each a
+turn through only the directions not yet seen, depth-primary person localisation with a lidar cross-check, merging (a
 sighting joins a candidate whose gate it falls inside, and two candidates merge only when
 their means are within 0.6 m and at most one of them already has three sightings), a live
 `MarkerArray` on `/people_markers`, and a return to
@@ -15,7 +15,9 @@ people, 10/10 within 0.22 m) and
 [`docs/results_regression_scene.md`](docs/results_regression_scene.md) (twelve people
 including a pair standing 1.50 m apart, 12/12 within 0.19 m, no duplicates). The speed work
 that took the tour from 37:43 at 0.5 m/s to 23:17 at 1.5 m/s (23:44 with twelve people) is in
-[`docs/results_speed_3x.md`](docs/results_speed_3x.md). This README remains the development
+[`docs/results_speed_3x.md`](docs/results_speed_3x.md); the partial sweeps that took it from
+13:32 to 6:43, and the cause of the AMCL losses, are in
+[`docs/results_partial_sweeps.md`](docs/results_partial_sweeps.md). This README remains the development
 record: verified environment facts, runtime interfaces, and the detector experiments the
 plan is based on.
 
@@ -83,10 +85,11 @@ ros2 launch search search.launch.py publish_debug_image:=false
 
 `launch/search.launch.py` starts `discover` and `search` together.
 
-The waypoints are a 104-entry table of map-frame viewpoints (`WAYPOINTS` in `search.cpp`,
-derived from the occupancy map by `docs/experiments/coverage_plan.py`); the home
-pose is wherever the robot was when the node started. A failed waypoint is counted and the
-search continues with the next one; a failed return home is reported as such.
+The waypoints are a 53-entry table of map-frame stops (`WAYPOINTS` in `search.cpp`, derived
+from the occupancy map by `docs/experiments/sweep_plan.py`, drawn in
+`docs/experiments/sweep_plan.png`), each with the arc the camera has to sweep there. The home
+pose is wherever the robot was when the node started. A failed waypoint is tried once more
+after the last one; a failed return home is reported as such.
 
 ### What has been tested (simulation running)
 

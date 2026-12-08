@@ -1,5 +1,8 @@
 """Derive the search viewpoints from the warehouse occupancy map.
 
+SUPERSEDED by sweep_plan.py, which plans the shipped table. The rays marched here skip
+about half the floor cells at 6 m, so every coverage figure is an underestimate.
+
 Offline planning tool, not part of the robot's software: it produces the
 WAYPOINTS table that search.cpp hardcodes, as the assignment asks. The robot
 spins a full turn at each viewpoint, so the camera's field of view does not

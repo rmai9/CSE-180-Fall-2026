@@ -234,7 +234,7 @@ public:
     model_path_ = declare_parameter<std::string>("model_path", default_model_path());
     conf_threshold_ = declare_parameter<double>("conf_threshold", 0.5);
     nms_iou_ = declare_parameter<double>("nms_iou", 0.5);
-    max_rate_hz_ = declare_parameter<double>("max_rate_hz", 3.0);
+    max_rate_hz_ = declare_parameter<double>("max_rate_hz", 5.0);
     num_threads_ = declare_parameter<int>("num_threads", 2);
     image_topic_ = declare_parameter<std::string>("image_topic", "/rgbd_camera/image");
     publish_debug_image_ = declare_parameter<bool>("publish_debug_image", true);
@@ -448,7 +448,7 @@ private:
   std::string model_path_;
   double conf_threshold_ = 0.5;
   double nms_iou_ = 0.5;
-  double max_rate_hz_ = 3.0;
+  double max_rate_hz_ = 5.0;
   int num_threads_ = 2;
   std::string image_topic_;
   bool publish_debug_image_ = true;

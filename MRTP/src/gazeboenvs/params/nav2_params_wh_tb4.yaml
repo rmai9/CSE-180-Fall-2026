@@ -118,11 +118,12 @@ controller_server:
       max_lookahead_dist: 1.5
       lookahead_time: 1.5
       use_velocity_scaled_lookahead_dist: false
-      # CSE180 search: 0.4 m/s over the last 0.8 m was a 2 s crawl per leg with
-      # nothing to collide with; 0.9 m/s inside 0.25 m still decelerates into the
-      # goal (arrival error was 0.10 m mean / 0.20 m max before this change).
-      min_approach_linear_velocity: 0.9
-      approach_velocity_scaling_dist: 0.25
+      # CSE180 search: slow down over the last 1.0 m. The simulated base brakes at
+      # 2 m/s2, so it needs 0.56 m to stop from 1.5 m/s. With 0.9 m/s inside 0.25 m
+      # the goal was declared reached at 1.35 m/s and the robot came to rest 0.42 m
+      # from the waypoint on average (0.83 m max), twice against a shelf.
+      min_approach_linear_velocity: 0.3
+      approach_velocity_scaling_dist: 1.0
       use_collision_detection: true
       max_allowed_time_to_collision_up_to_carrot: 1.0
       use_regulated_linear_velocity_scaling: true
@@ -134,6 +135,13 @@ controller_server:
       rotate_to_heading_min_angle: 1.2
       max_angular_accel: 3.2
       transform_tolerance: 0.1
+
+# CSE180 search: these two header lines were lost when the MPPI block was replaced
+# (8ac3918), which left the whole section unread: Nav2 ran the local costmap on its
+# defaults, with a 0.10 m robot radius (the robot's is 0.22) and the full static map
+# instead of a 3 m rolling window.
+local_costmap:
+  local_costmap:
     ros__parameters:
       update_frequency: 5.0
       publish_frequency: 2.0
@@ -177,11 +185,17 @@ controller_server:
 global_costmap:
   global_costmap:
     ros__parameters:
-      update_frequency: 1.0
+      # CSE180 search: plan around people early and wide. The lidar sees a person's legs,
+      # but Gazebo's "Casual female" collides as a 0.76 m wide box, so a path 0.3 m from
+      # the legs jams the robot on it; the wheels then slip, odometry runs on and AMCL is
+      # lost. At 1.5 m/s, 2.5 m of sight and a 1 Hz map were also too late to steer away.
+      # Hence the larger radius and inflation here (the planner's margin; the controller
+      # keeps the real one in local_costmap), 6 m of sight and 3 Hz.
+      update_frequency: 3.0
       publish_frequency: 1.0
       global_frame: map
       robot_base_frame: base_link
-      robot_radius: 0.22
+      robot_radius: 0.30
       resolution: 0.05
       track_unknown_space: true
       plugins: ["static_layer", "obstacle_layer", "inflation_layer"]
@@ -195,17 +209,17 @@ global_costmap:
           clearing: True
           marking: True
           data_type: "LaserScan"
-          raytrace_max_range: 3.0
+          raytrace_max_range: 7.0
           raytrace_min_range: 0.0
-          obstacle_max_range: 2.5
+          obstacle_max_range: 6.0
           obstacle_min_range: 0.0
       static_layer:
         plugin: "nav2_costmap_2d::StaticLayer"
         map_subscribe_transient_local: True
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"
-        cost_scaling_factor: 3.0
-        inflation_radius: 0.7
+        cost_scaling_factor: 2.0
+        inflation_radius: 1.1
       always_send_full_costmap: True
 
 # The yaml_filename does not need to be specified since it going to be set by defaults in launch.
@@ -320,10 +334,13 @@ collision_monitor:
     # CSE180 search: 1.2 s -> 0.4 s together with vx_max 0.5 -> 1.5 m/s.
     # The approach zone caps speed at clearance / time_before_collision, so the old
     # value held the robot at ~0.5 m/s in the aisles no matter what vx_max said.
+    # A circle just outside the body (radius 0.164 m), not the costmap's 0.22 m
+    # footprint: a shelf between the two counts as already inside the robot, and then
+    # every motion is stopped, turning and backing out included, for good.
     FootprintApproach:
-      type: "polygon"
+      type: "circle"
+      radius: 0.18
       action_type: "approach"
-      footprint_topic: "/local_costmap/published_footprint"
       time_before_collision: 0.4
       simulation_time_step: 0.1
       min_points: 6

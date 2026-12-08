@@ -1,5 +1,8 @@
 """Choose a shorter tour: fewer viewpoints, the same floor, the same people.
 
+SUPERSEDED by sweep_plan.py, which plans the shipped table. The rays marched here skip
+about half the floor cells at 6 m, so every coverage figure is an underestimate.
+
 `coverage_plan.py` answers "which lattice poses see 98 % of the floor". Its greedy
 cover keeps picking while the *whole* floor is still below the target, so the last
 twenty of the 104 viewpoints bought 6-12 m2 each -- and each of them costs a drive

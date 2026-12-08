@@ -115,6 +115,11 @@ to try is 2.0 rad/s: about 1 s more per waypoint, ~1.7 min on the tour.
 
 ### Can a smaller viewpoint set shorten the tour?
 
+> **Superseded.** The coverage figures in this section are too low: the 720 rays used here step
+> over about half of the floor cells. Counted per cell, the 104 viewpoints cover 100 %, and 53
+> stops with partial sweeps are enough. The AMCL losses blamed on the spin rate above were
+> collisions. See `results_partial_sweeps.md`.
+
 The viewpoint count, not their arrangement, sets the floor of the tour: each viewpoint costs one
 full spin plus one Nav2 goal, and the aisle path between them cannot follow the straight line from
 one to the next. `docs/experiments/tour_opt.py` prices that trade-off. It rebuilds the same floor
