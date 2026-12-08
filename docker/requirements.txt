@@ -4,3 +4,16 @@ typing_extensions
 catkin_pkg
 empy
 lark
+# CSE180 search: planning and plotting scripts (CSE180/src/search/docs/experiments)
+numpy<2        # ROS Jazzy's cv_bridge is built against numpy 1.x
+scipy
+pillow
+matplotlib
+
+# CSE180 search also needs one package that pip cannot install. Without it the
+# detector (discover) does not build:
+#   apt-get install -y ros-jazzy-onnxruntime-vendor
+
+# Optional, several GB: only to re-export the YOLO model or re-run the yolo_*.py
+# experiments. The exported model is already in CSE180/src/search/models.
+#   pip install ultralytics onnx onnxslim onnxruntime
